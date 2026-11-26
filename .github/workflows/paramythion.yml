@@ -1,0 +1,106 @@
+# Every check of the repo, on GitHub; tests never run on a developer's PC. One file, three modes:
+#
+# - Inline (neither variable below set): this repo runs its jobs on pushes, pull requests and
+#   tools\test.ps1 runs.
+# - Private source (variable PARA_RUNNER_REPO set here): no job runs here, because a private repo
+#   needs paid Actions minutes. tools\test.ps1 keeps a copy of this file as paramythion.yml in the
+#   public runner repo and starts each run there.
+# - Runner (variable PARA_SOURCE_REPO set, in the public runner repo): checks out the private
+#   source with the read-only deploy key in secret PARA_DEPLOY_KEY, prints only PASS and FAIL
+#   lines, and uploads each job's logs sealed with the public key in variable PARA_LOG_PUBLIC_KEY
+#   (tools/seal.ps1). Only workflow_dispatch runs there. Never add pull_request_target to this
+#   file: it would hand the secrets to fork pull requests.
+#
+# tools/setup-test-runner.ps1 sets the runner up; tools/ci.sh holds each job's checks.
+name: tests
+run-name: ${{ inputs.run_key || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source commit to test (runner mode)
+        required: false
+        default: ""
+      run_key:
+        description: Run name, so tools\test.ps1 can find this run
+        required: false
+        default: ""
+
+concurrency:
+  group: tests-${{ inputs.run_key || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  QUIET: ${{ vars.PARA_SOURCE_REPO != '' && '1' || '' }}
+  LOGS: ${{ github.workspace }}/../logs
+
+jobs:
+  check:
+    name: ${{ matrix.job }}
+    if: >-
+      (vars.PARA_SOURCE_REPO == '' && vars.PARA_RUNNER_REPO == '') ||
+      (vars.PARA_SOURCE_REPO != '' && github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [rust, web]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.PARA_SOURCE_REPO || github.repository }}
+          ssh-key: ${{ vars.PARA_SOURCE_REPO != '' && secrets.PARA_DEPLOY_KEY || '' }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - if: matrix.job == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Caches only the third-party crates, never this repo's own build.
+      - if: matrix.job == 'rust'
+        uses: Swatinem/rust-cache@v2
+      - if: matrix.job == 'web'
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - if: matrix.job == 'web'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Checks
+        run: bash tools/ci.sh ${{ matrix.job }}
+      - name: Seal the logs
+        if: always() && env.QUIET != ''
+        shell: pwsh
+        env:
+          LOG_PUBLIC_KEY: ${{ vars.PARA_LOG_PUBLIC_KEY }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'logs.zip'
+          Compress-Archive -Path (Join-Path $env:LOGS '*') -DestinationPath $zip -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'sealed') | Out-Null
+          . ./tools/seal.ps1
+          Protect-File -InFile $zip -OutFile (Join-Path $env:RUNNER_TEMP "sealed/${{ matrix.job }}.sealed") -PublicKeyXml $env:LOG_PUBLIC_KEY
+      - uses: actions/upload-artifact@v4
+        if: always() && env.QUIET != ''
+        with:
+          name: sealed-${{ matrix.job }}
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always() && env.QUIET == ''
+        with:
+          name: logs-${{ matrix.job }}
+          path: ${{ env.LOGS }}
+          retention-days: 7
+      - name: Result
+        run: test "$(cat "$LOGS/failed")" = 0

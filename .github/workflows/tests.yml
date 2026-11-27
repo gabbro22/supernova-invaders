@@ -183,7 +183,6 @@ jobs:
             ~\.rustup\toolchains
             ~\.cargo\registry
             native\target
-            native\text-reader\models
           key: rust-${{ runner.os }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
           restore-keys: rust-${{ runner.os }}-
 

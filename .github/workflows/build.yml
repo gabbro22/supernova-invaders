@@ -111,8 +111,23 @@ jobs:
           key: venvs-${{ runner.os }}-py310-${{ hashFiles('gui/pyproject.toml', 'ocr/pyproject.toml', 'tools/setup.ps1') }}
           restore-keys: venvs-${{ runner.os }}-py310-
 
-      - name: Cache Rust toolchain and crates
-        if: matrix.tier == 'alpha' || matrix.tier == 'dev'
+      # On the public runner repo (`TEST_SOURCE_REPO != ''`), never cache `native\target`: Actions
+      # caches on a public repo are readable by anyone, so keep only the Rust toolchain and public
+      # crates.io registry cached there.
+      - name: Cache Rust toolchain and crates (public runner)
+        if: vars.TEST_SOURCE_REPO != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.rustup\toolchains
+            ~\.cargo\registry
+          key: rust-deps-${{ runner.os }}-${{ matrix.tier }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
+          restore-keys: |
+            rust-deps-${{ runner.os }}-${{ matrix.tier }}-
+            rust-deps-${{ runner.os }}-
+
+      - name: Cache Rust toolchain and crates (private repo)
+        if: vars.TEST_SOURCE_REPO == ''
         uses: actions/cache@v4
         with:
           path: |

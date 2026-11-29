@@ -285,7 +285,6 @@ jobs:
           $packages = @((cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { $_.name })
           cargo clean --locked @($packages | ForEach-Object { '-p'; $_ }) *> $null
           if ($LASTEXITCODE -ne 0) { exit 0 }
-          Remove-Item target\cargo-timings -Recurse -Force -ErrorAction SilentlyContinue
           "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           exit 0
 

@@ -10,7 +10,8 @@
 #   file. Only workflow_dispatch and the nightly schedule run there. Never add pull_request_target
 #   to this file: it would hand the secrets to fork PRs.
 #
-# Jobs: plan works out the suites (tools\test.ps1 -ListSuites, the same selection a PC run makes),
+# Jobs: plan takes the suites tools\test.ps1 planned on the PC (-Suites in test_args), or works them
+# out itself (tools\test.ps1 -ListSuites, the same selection),
 # test runs each suite on its own runner, and report joins their lines into one PR comment and one
 # test-report-<run id> artifact (summary.txt plus each suite's report).
 #
@@ -74,7 +75,8 @@ jobs:
        (github.event_name != 'pull_request' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
          !github.event.pull_request.draft)))
-    runs-on: windows-latest
+    # With the suites already planned nothing is checked out, and a Linux runner starts faster.
+    runs-on: ${{ contains(inputs.test_args, '-Suites ') && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 10
     outputs:
       suites: ${{ steps.plan.outputs.suites }}
@@ -86,9 +88,10 @@ jobs:
       QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
     defaults:
       run:
-        shell: powershell
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        if: ${{ !contains(inputs.test_args, '-Suites ') }}
         with:
           repository: ${{ vars.TEST_SOURCE_REPO || github.repository }}
           token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
@@ -98,6 +101,7 @@ jobs:
           persist-credentials: true
 
       - name: Fetch main for -Changed
+        if: ${{ !contains(inputs.test_args, '-Suites ') }}
         # The history of the tested commit and origin/main (the merge base -Changed diffs against),
         # quietly, so no ref names reach the log.
         run: |
@@ -122,12 +126,19 @@ jobs:
           else { $runArgs = @('-NoCache') }
           # Each test job adds its own -Only, so a requested -Only only narrows the plan.
           $jobArgs = @()
+          $planned = ''
           for ($i = 0; $i -lt $runArgs.Count; $i++) {
             if ($runArgs[$i] -ieq '-Only') { $i++; continue }
+            if ($runArgs[$i] -ieq '-Suites') { $i++; $planned = $runArgs[$i]; continue }
             $jobArgs += $runArgs[$i]
           }
+          if ($planned) {
+            $out = @("SUITES=$planned")
+            $code = 0
+          } else {
           $out = @(& powershell -ExecutionPolicy Bypass -File tools\test.ps1 -Local -ListSuites @runArgs *>&1 | ForEach-Object { "$_" })
           $code = $LASTEXITCODE
+          }
           # Runner mode: the selection prints changed paths, so only the suite list reaches the log.
           if (-not $env:QUIET) { $out | ForEach-Object { Write-Host $_ } }
           if ($code -ne 0) { Write-Host "Planning failed (exit $code)"; exit 1 }
@@ -173,35 +184,48 @@ jobs:
           git fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
           if ($LASTEXITCODE -ne 0) { Write-Host 'Fetching main failed'; exit 1 }
 
-      # The rust suite needs no Python: the four Python steps below skip it, and it keeps the
-      # compiler that native\rust-toolchain.toml names, the crates and the build folder instead.
-      - name: Cache Rust
-        if: matrix.suite == 'rust'
-        uses: actions/cache@v4
+      # The rust suites need no Python: the four Python steps below skip them (and bridge, which is
+      # Node.js only). They keep the compiler that native\rust-toolchain.toml names, the downloaded
+      # crates and the built third-party crates. The workspace's own crates never go in: a checkout
+      # gives every file a new time, so cargo builds them again anyway, and with them one cache grew
+      # to 6 GB that took longer to download than the tests to run. A new week starts a new cache,
+      # so crates dropped from Cargo.lock do not pile up.
+      - name: Rust cache key
+        id: rust-key
+        if: startsWith(matrix.suite, 'rust')
+        run: |
+          $now = [DateTime]::UtcNow
+          "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Restore the Rust cache
+        id: rust-cache
+        if: startsWith(matrix.suite, 'rust')
+        uses: actions/cache/restore@v4
         with:
           path: |
-            ~\.rustup\toolchains
-            ~\.cargo\registry
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
             native\target
             native\text-reader\models
-          key: rust-${{ runner.os }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-
+          key: ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
+          restore-keys: ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
 
       # The runner image has no Python 3.10, so setup-python downloaded it on every run (about 45s).
       - name: Cache Python
-        if: matrix.suite != 'rust'
+        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
         uses: actions/cache@v4
         with:
           path: ${{ runner.tool_cache }}/Python/3.10.11
           key: python-${{ runner.os }}-3.10.11
 
       - uses: actions/setup-python@v5
-        if: matrix.suite != 'rust'
+        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
         with:
           python-version: '3.10.11'
 
       - name: Cache the shared venvs
-        if: matrix.suite != 'rust'
+        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
         uses: actions/cache@v4
         with:
           path: ~\AppData\Local\Automatoes\venvs
@@ -209,7 +233,7 @@ jobs:
           restore-keys: venvs-${{ runner.os }}-py310-
 
       - name: Setup
-        if: matrix.suite != 'rust'
+        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
         run: |
           $ErrorActionPreference = 'Continue'
           if ($env:QUIET) {
@@ -248,6 +272,34 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\summary" | Out-Null
           [IO.File]::WriteAllLines("$env:RUNNER_TEMP\summary\$env:SUITE.txt", [string[]]$lines)
           exit $code
+
+      - name: Keep only third-party crates for the Rust cache
+        id: rust-trim
+        if: always() && startsWith(matrix.suite, 'rust') && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # test.ps1 leaves this file once every third-party crate is built. Without it the cache
+          # would be kept half filled, and a cache is never replaced under the same key.
+          if (-not (Test-Path "$env:RUNNER_TEMP\rust-dependencies-built")) { exit 0 }
+          Set-Location native
+          $packages = @((cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { $_.name })
+          cargo clean --locked @($packages | ForEach-Object { '-p'; $_ }) *> $null
+          if ($LASTEXITCODE -ne 0) { exit 0 }
+          Remove-Item target\cargo-timings -Recurse -Force -ErrorAction SilentlyContinue
+          "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          exit 0
+
+      - name: Save the Rust cache
+        if: always() && steps.rust-trim.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            native\target
+            native\text-reader\models
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Keep the suite lines
         if: always()

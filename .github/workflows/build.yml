@@ -111,6 +111,19 @@ jobs:
           key: venvs-${{ runner.os }}-py310-${{ hashFiles('gui/pyproject.toml', 'ocr/pyproject.toml', 'tools/setup.ps1') }}
           restore-keys: venvs-${{ runner.os }}-py310-
 
+      - name: Cache Rust toolchain and crates
+        if: matrix.tier == 'alpha' || matrix.tier == 'dev'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.rustup\toolchains
+            ~\.cargo\registry
+            native\target
+          key: rust-build-${{ runner.os }}-${{ matrix.tier }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
+          restore-keys: |
+            rust-build-${{ runner.os }}-${{ matrix.tier }}-
+            rust-build-${{ runner.os }}-
+
       - name: Inno Setup
         run: |
           $ErrorActionPreference = 'Continue'

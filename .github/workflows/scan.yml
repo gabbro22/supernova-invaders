@@ -1,0 +1,134 @@
+# Scans pictures for the Dev editor on GitHub's Windows machines. Only tools\scan-cloud.ps1 starts
+# it, and it only runs on the public runner repo (variable TEST_SOURCE_REPO set, see tests.yml).
+#
+# The pictures are sealed packs (tools\scan_packs.ps1) on a temporary release of the private repo.
+# Their key is in input ref, a temporary commit there. Secret SOURCE_TOKEN reads both.
+#
+# The log and the artifacts of a run here are public, so nothing from the source, no picture and no
+# text read in one may reach them. Every command's output goes to a file. The results and those
+# files are sealed with the public key in variable TEST_LOG_PUBLIC_KEY, and only they are uploaded.
+#
+# This workflow only reads the tests' Rust cache. It never saves one, because a cache of a public
+# repo is not private. Never add another trigger: a fork's pull request must never get the secret.
+name: scan
+run-name: ${{ inputs.release }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'The temporary commit with the key'
+        required: true
+      release:
+        description: 'The temporary release with the packs'
+        required: true
+      packs:
+        description: 'How many packs it has'
+        required: true
+      machines:
+        description: 'The number of each machine as a JSON list, such as [1,2]'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    if: vars.TEST_SOURCE_REPO != ''
+    name: scan (${{ matrix.machine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(inputs.machines) }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.TEST_SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Rust cache key
+        id: rust-key
+        run: |
+          $now = [DateTime]::UtcNow
+          "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      # The same paths and keys as the rust suite in tests.yml, or it is never found.
+      - name: Restore the tests' Rust cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            native\target
+            native\text-reader\models
+          key: rust-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
+          restore-keys: rust-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+
+      # The crates, the profile and the linker are the rust suite's, so its cache fits. That profile
+      # optimizes what reads text and compares pictures.
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $log = "$env:RUNNER_TEMP\build.log"
+          & powershell -ExecutionPolicy Bypass -File tools\fetch-text-models.ps1 *> $log
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = 'rust-lld.exe'
+            Set-Location native
+            & cargo build --locked --workspace --exclude window --bin AutomatoesEngine *>> $log
+            $code = $LASTEXITCODE
+          }
+          Write-Host "build exit $code (output sealed)"
+          exit $code
+
+      - name: Scan
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          SOURCE_REPO: ${{ vars.TEST_SOURCE_REPO }}
+          RESULTS_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
+          RELEASE: ${{ inputs.release }}
+          PACKS: ${{ inputs.packs }}
+          MACHINE: ${{ matrix.machine }}
+          MACHINES: ${{ strategy.job-total }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $scanArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\scan-machine.ps1',
+            '-Release', $env:RELEASE, '-Machine', $env:MACHINE, '-Machines', $env:MACHINES, '-Packs', $env:PACKS,
+            '-Engine', "$PWD\native\target\debug\AutomatoesEngine.exe", '-Out', "$env:RUNNER_TEMP\sealed")
+          & powershell @scanArgs *> "$env:RUNNER_TEMP\scan.log"
+          $code = $LASTEXITCODE
+          Write-Host "scan exit $code (output sealed)"
+          exit $code
+
+      - name: Seal the logs
+        if: always()
+        env:
+          RESULTS_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $logs = "$env:RUNNER_TEMP\logs"
+          New-Item -ItemType Directory -Force -Path $logs, "$env:RUNNER_TEMP\sealed" | Out-Null
+          foreach ($log in @("$env:RUNNER_TEMP\build.log", "$env:RUNNER_TEMP\scan.log")) {
+            if (Test-Path $log) { Copy-Item $log $logs }
+          }
+          . .\tools\scan_packs.ps1
+          Protect-ScanFolder -Folder $logs -OutFile "$env:RUNNER_TEMP\sealed\logs-$([int]$env:MACHINE).sealed" -PublicKeyXml $env:RESULTS_PUBLIC_KEY
+
+      - name: Keep the sealed results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-${{ matrix.machine }}
+          path: ${{ runner.temp }}/sealed/*.sealed
+          retention-days: 1
+          if-no-files-found: ignore

@@ -1,4 +1,4 @@
-# Builds the app on GitHub's Windows runners, one job per tier (docs/DESIGN.md, Build tiers). One
+# Builds the app on GitHub's Windows runners, one job per tier (`native/window/src/features.rs`). One
 # file, three modes, the same as tests.yml:
 #
 # - Inline (no repo variables set, the repo is public): builds run right here, after every push to
@@ -11,7 +11,7 @@
 #   from the source and no build is readable there. Only workflow_dispatch runs there.
 #
 # tools\setup-test-runner.ps1 copies this file to the runner repo next to tests.yml. Releases still
-# go through tools\publish.ps1 (docs/RELEASING.md).
+# go through tools\publish.ps1.
 name: build
 run-name: ${{ inputs.run_key || github.event.head_commit.message || github.workflow }}
 

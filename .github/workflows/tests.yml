@@ -84,7 +84,6 @@ jobs:
     env:
       AUTOMATOES_ALLOW_LOCAL: '1'
       AUTOMATOES_NO_ELEVATE: '1'
-      PYTHONUTF8: '1'
       QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
     defaults:
       run:
@@ -163,7 +162,6 @@ jobs:
       # One suite per runner: nothing else runs here.
       AUTOMATOES_ALLOW_LOCAL: '1'
       AUTOMATOES_NO_ELEVATE: '1'
-      PYTHONUTF8: '1'
       # Runner mode: nothing from the source may reach the public log.
       QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
     defaults:
@@ -184,8 +182,7 @@ jobs:
           git fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
           if ($LASTEXITCODE -ne 0) { Write-Host 'Fetching main failed'; exit 1 }
 
-      # The rust suites need no Python: the four Python steps below skip them (and bridge, which is
-      # Node.js only). They keep the compiler that native\rust-toolchain.toml names, the downloaded
+      # The rust suites keep the compiler that native\rust-toolchain.toml names, the downloaded
       # crates and the built third-party crates. The workspace's own crates never go in: a checkout
       # gives every file a new time, so cargo builds them again anyway, and with them one cache grew
       # to 6 GB that took longer to download than the tests to run. A new week starts a new cache,
@@ -210,27 +207,6 @@ jobs:
             native\text-reader\models
           key: ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
           restore-keys: ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-
-      # The runner image has no Python 3.10, so setup-python downloaded it on every run (about 45s).
-      - name: Cache Python
-        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.tool_cache }}/Python/3.10.11
-          key: python-${{ runner.os }}-3.10.11
-
-      - uses: actions/setup-python@v5
-        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
-        with:
-          python-version: '3.10.11'
-
-      - name: Cache the shared venvs
-        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
-        uses: actions/cache@v4
-        with:
-          path: ~\AppData\Local\Automatoes\venvs
-          key: venvs-${{ runner.os }}-py310-${{ hashFiles('gui/pyproject.toml', 'ocr/pyproject.toml', 'tools/setup.ps1') }}
-          restore-keys: venvs-${{ runner.os }}-py310-
 
       - name: Setup
         if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}

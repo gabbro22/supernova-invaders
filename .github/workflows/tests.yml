@@ -97,16 +97,30 @@ jobs:
           ref: ${{ inputs.ref || github.event.pull_request.head.sha || (vars.TEST_SOURCE_REPO != '' && 'main') || github.sha }}
           # Only the tested commit: a full fetch prints every branch name of the source in the log.
           fetch-depth: 1
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Fetch main for -Changed
         if: ${{ !contains(inputs.test_args, '-Suites ') }}
+        env:
+          FETCH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
         # The history of the tested commit and origin/main (the merge base -Changed diffs against),
-        # quietly, so no ref names reach the log.
+        # quietly, so no ref names reach the log. Auth travels only in a transient -c header and is
+        # never written to .git/config or left in the environment for later steps.
         run: |
           $ErrorActionPreference = 'Continue'
-          git fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
-          if ($LASTEXITCODE -ne 0) { Write-Host 'Fetching main failed'; exit 1 }
+          $gitArgs = @()
+          if ($env:FETCH_TOKEN) {
+            $basic = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($env:FETCH_TOKEN)"))
+            $gitArgs += @('-c', "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
+          }
+          Remove-Item Env:FETCH_TOKEN -ErrorAction SilentlyContinue
+          git @gitArgs fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            git @gitArgs fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" *> $null
+            $code = $LASTEXITCODE
+          }
+          if ($code -ne 0) { Write-Host 'Fetching main failed'; exit 1 }
 
       - name: Plan
         id: plan
@@ -174,13 +188,26 @@ jobs:
           token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
           ref: ${{ inputs.ref || github.event.pull_request.head.sha || (vars.TEST_SOURCE_REPO != '' && 'main') || github.sha }}
           fetch-depth: 1
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Fetch main for -Changed
+        env:
+          FETCH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
         run: |
           $ErrorActionPreference = 'Continue'
-          git fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
-          if ($LASTEXITCODE -ne 0) { Write-Host 'Fetching main failed'; exit 1 }
+          $gitArgs = @()
+          if ($env:FETCH_TOKEN) {
+            $basic = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($env:FETCH_TOKEN)"))
+            $gitArgs += @('-c', "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
+          }
+          Remove-Item Env:FETCH_TOKEN -ErrorAction SilentlyContinue
+          git @gitArgs fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            git @gitArgs fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" *> $null
+            $code = $LASTEXITCODE
+          }
+          if ($code -ne 0) { Write-Host 'Fetching main failed'; exit 1 }
 
       # The rust suites keep the compiler that native\rust-toolchain.toml names, the downloaded
       # crates and the built third-party crates. The workspace's own crates never go in: a checkout
@@ -359,6 +386,7 @@ jobs:
         env:
           SUITES: ${{ needs.plan.outputs.suites }}
           PLAN: ${{ needs.plan.result }}
+          TEST_RESULT: ${{ needs.test.result }}
         run: |
           $suites = @()
           if ($env:SUITES) { $suites = @($env:SUITES | ConvertFrom-Json) }
@@ -382,7 +410,8 @@ jobs:
           [IO.File]::WriteAllLines("$PWD/report/summary.txt", [string[]]$lines)
           $lines | ForEach-Object { Write-Host $_ }
           $failed = @($lines | Where-Object { $_ -match '\sFAIL\b' })
-          $ok = $env:PLAN -eq 'success' -and $failed.Count -eq 0
+          $testOk = ($env:TEST_RESULT -eq 'success') -or ($env:TEST_RESULT -eq 'skipped' -and $suites.Count -eq 0)
+          $ok = ($env:PLAN -eq 'success') -and $testOk -and ($failed.Count -eq 0)
           "ok=$($ok.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       # A run a newer push cancelled says nothing: its "no result" lines are not a failure.

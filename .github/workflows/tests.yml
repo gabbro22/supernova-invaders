@@ -117,8 +117,8 @@ jobs:
           $requested = @("$env:TEST_ARGS" -split '\s+' | Where-Object { $_ })
           if ('${{ github.event_name }}' -eq 'pull_request') { $runArgs = @('-Changed') }
           elseif ($requested.Count -gt 0) {
-            # Sent by tools\test.ps1 (tools\test_cloud.ps1): switches and suite lists only.
-            $bad = @($requested | Where-Object { $_ -notmatch '^-?[A-Za-z][A-Za-z0-9,-]*$' })
+            # Sent by tools\test.ps1 (tools\test_cloud.ps1): switches, suite lists, and -TestTarget names only.
+            $bad = @($requested | Where-Object { $_ -notmatch '^-?[A-Za-z][A-Za-z0-9_,-]*$' })
             if ($bad.Count) { Write-Host "Refused test_args: $($bad -join ' ')"; exit 1 }
             $runArgs = $requested
           }

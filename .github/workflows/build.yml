@@ -29,7 +29,7 @@ on:
         required: false
         default: ''
       build_label:
-        description: 'Release tag baked into the build, such as v0.4.16-alpha.5 (empty: none)'
+        description: 'Release tag baked into the build, such as v0.4.16-alpha.5 or beta=v0.7.1-beta.1,alpha=v0.7.1-alpha.1 (empty: none)'
         required: false
         default: ''
       run_key:
@@ -81,7 +81,6 @@ jobs:
       run:
         shell: powershell
     env:
-      PYTHONUTF8: '1'
       AUTOMATOES_NO_ELEVATE: '1'
       # Runner mode: nothing from the source may reach the public log.
       QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
@@ -94,35 +93,32 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Cache Python
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.tool_cache }}/Python/3.10.11
-          key: python-${{ runner.os }}-3.10.11
+      # Cache the pinned Rust toolchain, public crates.io index/cache tarballs, public ONNX text
+      # models, and ONLY scrubbed third-party compiled crates in native\target\release (mirroring
+      # tests.yml). Workspace crates, generated key files, and AUTOMATOES_* fingerprints are
+      # scrubbed and verified absent before saving; a new week starts a fresh cache.
+      - name: Rust cache key
+        id: rust-key
+        run: |
+          $now = [DateTime]::UtcNow
+          "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.10.11'
-
-      - name: Cache the shared venvs
-        uses: actions/cache@v4
-        with:
-          path: ~\AppData\Local\Automatoes\venvs
-          key: venvs-${{ runner.os }}-py310-${{ hashFiles('gui/pyproject.toml', 'ocr/pyproject.toml', 'tools/setup.ps1') }}
-          restore-keys: venvs-${{ runner.os }}-py310-
-
-      # Never cache native\target in Actions caches: on the public runner or in public inline mode
-      # caches are readable by anyone, so keep only the Rust toolchain and public crates.io registry.
-      - name: Cache Rust toolchain and crates
-        uses: actions/cache@v4
+      - name: Restore the Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
-            ~\.rustup\toolchains
-            ~\.cargo\registry
-          key: rust-deps-${{ runner.os }}-${{ matrix.tier }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            native\text-reader\models
+            native\target\release
+          key: build-release-v2-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
           restore-keys: |
-            rust-deps-${{ runner.os }}-${{ matrix.tier }}-
-            rust-deps-${{ runner.os }}-
+            build-release-v2-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
+            build-release-v2-${{ runner.os }}-alpha-${{ steps.rust-key.outputs.week }}-
+            build-release-v2-${{ runner.os }}-dev-${{ steps.rust-key.outputs.week }}-
+            build-release-v2-${{ runner.os }}-
 
       - name: Inno Setup
         run: |
@@ -146,6 +142,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Build
+        id: build
         env:
           # Lifts the API limit the runner IPs share.
           GH_TOKEN: ${{ github.token }}
@@ -154,6 +151,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $buildArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\build-local-exe.ps1', '-Tier', $env:TIER)
+          # Support either one release tag (v0.7.1-alpha.1) or a comma list of per-tier tags
+          # (beta=v0.7.1-beta.1,alpha=v0.7.1-alpha.1) so parallel multi-tier builds bake each
+          # tier's own release tag into the top bar and updater.
+          if ($env:BUILD_LABEL -and $env:BUILD_LABEL.Contains('=')) {
+            $resolvedLabel = ''
+            foreach ($entry in @($env:BUILD_LABEL -split '[,\s]+' | Where-Object { $_ })) {
+              if ($entry -notmatch '^(stable|beta|alpha|dev)=(.+)$') { Write-Host 'Refused build_label'; exit 1 }
+              if ($Matches[1].ToLowerInvariant() -eq $env:TIER.ToLowerInvariant()) { $resolvedLabel = $Matches[2] }
+            }
+            $env:BUILD_LABEL = $resolvedLabel
+          }
           # A published build carries its release tag, which the top bar and the updater read.
           if ($env:BUILD_LABEL) {
             if ($env:BUILD_LABEL -notmatch '^v\d+\.\d+\.\d+(-(test|beta|alpha)\.\d+)?$') { Write-Host 'Refused build_label'; exit 1 }
@@ -203,6 +211,56 @@ jobs:
           retention-days: 7
           compression-level: 0
           if-no-files-found: ignore
+
+      # Runs AFTER Keep the sealed build so build-cloud.ps1 downloads the installer immediately
+      # without waiting for cache saving. Double-scrubs workspace artifacts and verifies zero
+      # workspace files or AUTOMATOES_* fingerprints remain before caching third-party crates.
+      - name: Scrub workspace crates from Rust cache
+        id: rust-trim
+        if: steps.build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          . .\tools\rust_build.ps1
+          $native = Join-Path $env:GITHUB_WORKSPACE 'native'
+          try {
+            Clear-ShippingRustWorkspaceArtifacts -Native $native
+            Push-Location $native
+            try {
+              $packages = @((cargo metadata --no-deps --offline --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { $_.name })
+              if ($packages.Count -gt 0) {
+                cargo clean --release --locked @($packages | ForEach-Object { '-p'; $_ }) *> $null
+              }
+            } finally {
+              Pop-Location
+            }
+            Clear-ShippingRustWorkspaceArtifacts -Native $native
+            $problems = @(Get-ShippingRustCacheProblems -Native $native)
+            if ($problems.Count -gt 0) {
+              if ($env:QUIET) {
+                Write-Host "rust cache scrub refused ($($problems.Count) residual item(s))"
+              } else {
+                Write-Host "rust cache scrub refused: $($problems -join '; ')"
+              }
+              exit 0
+            }
+            "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            Write-Host 'rust cache scrub: clean (third-party crates only)'
+          } catch {
+            Write-Host 'rust cache scrub failed; skipping cache save'
+          }
+          exit 0
+
+      - name: Save the Rust cache
+        if: steps.rust-trim.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            native\text-reader\models
+            native\target\release
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Keep the build
         if: env.QUIET != '1'

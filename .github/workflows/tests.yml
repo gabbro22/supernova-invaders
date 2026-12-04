@@ -114,21 +114,8 @@ jobs:
             $gitArgs += @('-c', "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
           }
           Remove-Item Env:FETCH_TOKEN -ErrorAction SilentlyContinue
-          # Try a shallow 50-commit fetch first (1-2s); fall back to --unshallow only if HEAD is
-          # further behind origin/main so merge-base always succeeds.
-          git @gitArgs fetch --quiet --no-tags --depth=50 origin "+refs/heads/main:refs/remotes/origin/main" *> $null
+          git @gitArgs fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
           $code = $LASTEXITCODE
-          if ($code -eq 0) {
-            $headSha = (git rev-parse HEAD 2>$null).Trim()
-            if ($headSha) {
-              git @gitArgs fetch --quiet --no-tags --depth=50 origin $headSha *> $null
-            }
-            git merge-base HEAD origin/main *> $null
-            if ($LASTEXITCODE -ne 0) {
-              git @gitArgs fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
-              $code = $LASTEXITCODE
-            }
-          }
           if ($code -ne 0) {
             git @gitArgs fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" *> $null
             $code = $LASTEXITCODE
@@ -203,27 +190,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Exclude runner work folders from Defender
-        run: |
-          $ErrorActionPreference = 'Continue'
-          try {
-            if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
-              $paths = @(
-                $env:GITHUB_WORKSPACE,
-                (Join-Path $env:USERPROFILE '.cargo'),
-                (Join-Path $env:USERPROFILE '.rustup'),
-                $env:RUNNER_TEMP,
-                [IO.Path]::GetTempPath().TrimEnd('\')
-              ) | Where-Object { $_ } | Select-Object -Unique
-              if ($paths.Count -gt 0) {
-                Add-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue
-                'AUTOMATOES_DEFENDER_EXCLUDED=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-              }
-            }
-          } catch { }
-
       - name: Fetch main for -Changed
-        if: ${{ (contains(needs.plan.outputs.args, '-Changed') && startsWith(matrix.suite, 'rust')) || matrix.suite == 'tools' }}
         env:
           FETCH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
         run: |
@@ -234,21 +201,8 @@ jobs:
             $gitArgs += @('-c', "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
           }
           Remove-Item Env:FETCH_TOKEN -ErrorAction SilentlyContinue
-          # Try a shallow 50-commit fetch first (1-2s); fall back to --unshallow only if HEAD is
-          # further behind origin/main so merge-base always succeeds.
-          git @gitArgs fetch --quiet --no-tags --depth=50 origin "+refs/heads/main:refs/remotes/origin/main" *> $null
+          git @gitArgs fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
           $code = $LASTEXITCODE
-          if ($code -eq 0) {
-            $headSha = (git rev-parse HEAD 2>$null).Trim()
-            if ($headSha) {
-              git @gitArgs fetch --quiet --no-tags --depth=50 origin $headSha *> $null
-            }
-            git merge-base HEAD origin/main *> $null
-            if ($LASTEXITCODE -ne 0) {
-              git @gitArgs fetch --quiet --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" *> $null
-              $code = $LASTEXITCODE
-            }
-          }
           if ($code -ne 0) {
             git @gitArgs fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" *> $null
             $code = $LASTEXITCODE
@@ -279,19 +233,7 @@ jobs:
             native\target
             native\text-reader\models
           key: ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
-          restore-keys: |
-            ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            ${{ matrix.suite }}-deps-${{ runner.os }}-
-
-      - name: Cache bridge npm dependencies
-        if: matrix.suite == 'bridge'
-        uses: actions/cache@v4
-        with:
-          path: |
-            tools\discord-agent-mcp\node_modules
-            ${{ runner.temp }}\t3-bridge-0.6.1
-          key: bridge-npm-${{ runner.os }}-${{ hashFiles('tools/discord-agent-mcp/package-lock.json', 'tools/test.ps1') }}
-          restore-keys: bridge-npm-${{ runner.os }}-
+          restore-keys: ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
 
       - name: Setup
         if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
@@ -316,12 +258,7 @@ jobs:
           # faulthandler dump, a warning) into a terminating error that kills the whole run.
           $ErrorActionPreference = 'Continue'
           $testArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\test.ps1', '-Local')
-          $extraArgs = @("$env:JOB_ARGS" -split '\s+' | Where-Object { $_ })
-          # Non-Rust suites were already selected by plan and skip Fetch main, so omit -Changed.
-          if (-not $env:SUITE.StartsWith('rust')) {
-            $extraArgs = @($extraArgs | Where-Object { $_ -ine '-Changed' })
-          }
-          $testArgs += $extraArgs
+          $testArgs += @("$env:JOB_ARGS" -split '\s+' | Where-Object { $_ })
           $testArgs += @('-Only', $env:SUITE)
           $log = "$env:RUNNER_TEMP\test.log"
           if ($env:QUIET) {
@@ -338,15 +275,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\summary" | Out-Null
           [IO.File]::WriteAllLines("$env:RUNNER_TEMP\summary\$env:SUITE.txt", [string[]]$lines)
           exit $code
-
-      - name: Keep the suite lines
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: summary-${{ matrix.suite }}
-          path: ${{ runner.temp }}/summary/
-          retention-days: 1
-          if-no-files-found: ignore
 
       - name: Keep only third-party crates for the Rust cache
         id: rust-trim
@@ -374,6 +302,15 @@ jobs:
             native\target
             native\text-reader\models
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+      - name: Keep the suite lines
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-${{ matrix.suite }}
+          path: ${{ runner.temp }}/summary/
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Seal the test reports
         if: always() && env.QUIET == '1'

@@ -36,6 +36,10 @@ on:
         description: 'Run name, so the caller can find this run'
         required: false
         default: ''
+      license_enforcement:
+        description: 'Compile-time license enforcement mode: off, shadow, or enforced (default: off)'
+        required: false
+        default: 'off'
 
 permissions:
   contents: read
@@ -148,9 +152,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TIER: ${{ matrix.tier }}
           BUILD_LABEL: ${{ inputs.build_label }}
+          LICENSE_ENFORCEMENT: ${{ inputs.license_enforcement || 'off' }}
         run: |
           $ErrorActionPreference = 'Continue'
-          $buildArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\build-local-exe.ps1', '-Tier', $env:TIER)
+          $enforcement = if ($env:LICENSE_ENFORCEMENT) { $env:LICENSE_ENFORCEMENT.Trim().ToLowerInvariant() } else { 'off' }
+          if ($enforcement -notin @('off', 'shadow', 'enforced')) { Write-Host 'Refused license_enforcement'; exit 1 }
+          $buildArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\build-local-exe.ps1', '-Tier', $env:TIER, '-LicenseEnforcement', $enforcement)
           # Support either one release tag (v0.7.1-alpha.1) or a comma list of per-tier tags
           # (beta=v0.7.1-beta.1,alpha=v0.7.1-alpha.1) so parallel multi-tier builds bake each
           # tier's own release tag into the top bar and updater.

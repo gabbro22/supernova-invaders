@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       tiers:
-        description: 'Comma list of tiers: stable, beta, solanum, solanum-max, alpha, dev'
+        description: 'Comma list of tiers: stable, beta, alpha, dev'
         required: false
         default: 'stable,beta,alpha,dev'
       ref:
@@ -67,7 +67,7 @@ jobs:
         run: |
           $tiers = @("$env:TIERS" -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
           if (-not $tiers.Count) { $tiers = @('stable', 'beta', 'alpha', 'dev') }
-          $bad = @($tiers | Where-Object { $_ -notin @('stable', 'beta', 'solanum', 'solanum-max', 'alpha', 'dev') })
+          $bad = @($tiers | Where-Object { $_ -notin @('stable', 'beta', 'alpha', 'dev') })
           if ($bad.Count) { Write-Host "Refused tiers: $($bad -join ' ')"; exit 1 }
           Write-Host "Tiers: $($tiers -join ', ')"
           "tiers=$(ConvertTo-Json -InputObject @($tiers) -Compress)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -167,14 +167,14 @@ jobs:
           if ($env:BUILD_LABEL -and $env:BUILD_LABEL.Contains('=')) {
             $resolvedLabel = ''
             foreach ($entry in @($env:BUILD_LABEL -split '[,\s]+' | Where-Object { $_ })) {
-              if ($entry -notmatch '^(stable|beta|solanum|solanum-max|alpha|dev)=(.+)$') { Write-Host 'Refused build_label'; exit 1 }
+              if ($entry -notmatch '^(stable|beta|alpha|dev)=(.+)$') { Write-Host 'Refused build_label'; exit 1 }
               if ($Matches[1].ToLowerInvariant() -eq $env:TIER.ToLowerInvariant()) { $resolvedLabel = $Matches[2] }
             }
             $env:BUILD_LABEL = $resolvedLabel
           }
           # A published build carries its release tag, which the top bar and the updater read.
           if ($env:BUILD_LABEL) {
-            if ($env:BUILD_LABEL -notmatch '^v\d+\.\d+\.\d+(-(test|beta|alpha|solanum|solanum-max)\.\d+)?$') { Write-Host 'Refused build_label'; exit 1 }
+            if ($env:BUILD_LABEL -notmatch '^v\d+\.\d+\.\d+(-(test|beta|alpha)\.\d+)?$') { Write-Host 'Refused build_label'; exit 1 }
             $buildArgs += @('-BuildLabel', $env:BUILD_LABEL)
           }
           $log = "$env:RUNNER_TEMP\build.log"

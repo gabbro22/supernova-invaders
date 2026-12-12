@@ -153,6 +153,9 @@ jobs:
           TIER: ${{ matrix.tier }}
           BUILD_LABEL: ${{ inputs.build_label }}
           LICENSE_ENFORCEMENT: ${{ inputs.license_enforcement || 'off' }}
+          # A shipped build refuses to compile without the P-256 envelope public key. The public
+          # key is not a secret, so it rides as a repository variable on the runner repo.
+          AUTOMATOES_ENVELOPE_PUBLIC_KEY: ${{ vars.AUTOMATOES_ENVELOPE_PUBLIC_KEY }}
         run: |
           $ErrorActionPreference = 'Continue'
           $enforcement = if ($env:LICENSE_ENFORCEMENT) { $env:LICENSE_ENFORCEMENT.Trim().ToLowerInvariant() } else { 'off' }

@@ -184,7 +184,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ws-cache
-          key: build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**') }}
           restore-keys: |
             build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
             build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
@@ -327,7 +327,7 @@ jobs:
             if (Test-Path $f) { Copy-Item $f $stage }
           }
           $zip = "$env:RUNNER_TEMP\build.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Fastest -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel NoCompression -Force
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\sealed" | Out-Null
           . .\tools\test_seal.ps1
           Protect-TestFile -InFile $zip -OutFile "$env:RUNNER_TEMP\sealed\build-$env:TIER.sealed" -PublicKeyXml $env:LOG_PUBLIC_KEY
@@ -348,7 +348,7 @@ jobs:
       # (zero wrapper crates, zero EXEs, zero per-build keys) encrypted with AES-256-GCM.
       - name: Prepare encrypted workspace cache
         id: ws-pack
-        if: steps.build.outcome == 'success' && env.QUIET == '1'
+        if: steps.build.outcome == 'success' && env.QUIET == '1' && steps.ws-cache.outputs.cache-hit != 'true'
         env:
           AUTOMATOES_WS_CACHE_SECRET: ${{ secrets.SOURCE_TOKEN }}
         run: |

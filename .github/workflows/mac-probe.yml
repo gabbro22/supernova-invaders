@@ -1,0 +1,87 @@
+# Mac feasibility runs on GitHub's Mac runners. This file lives only on the public runner repo
+# (.github/workflows/mac-probe.yml there); this copy is the reference.
+#
+# It checks out the private source with secret SOURCE_TOKEN, runs tools/mac-probe/run.sh with all
+# output redirected into a file, seals that folder with the public key in variable
+# TEST_LOG_PUBLIC_KEY (tools/test_seal.ps1) and uploads only the sealed file. Only
+# workflow_dispatch starts it. Never add pull_request_target: it would hand the secrets to forks.
+name: mac-probe
+run-name: ${{ inputs.run_key || 'mac-probe' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source commit or branch'
+        required: true
+      parts:
+        description: 'JSON list of parts (source, desktop)'
+        required: false
+        default: '["source","desktop"]'
+      image:
+        description: 'Runner image'
+        required: false
+        default: 'macos-latest'
+      run_key:
+        description: 'Run name, so the caller can find this run'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: vars.TEST_SOURCE_REPO != ''
+    name: probe (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.parts) }}
+    runs-on: ${{ inputs.image }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.TEST_SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          code=0
+          bash tools/mac-probe/run.sh "$PART" "$RUNNER_TEMP/out" > "$RUNNER_TEMP/out/run.log" 2>&1 || code=$?
+          echo "part $PART exit $code (output sealed)"
+
+      - name: Seal
+        if: always()
+        shell: pwsh
+        env:
+          LOG_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
+          PART: ${{ matrix.part }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          if (-not (Test-Path $out)) { exit 0 }
+          $zip = Join-Path $env:RUNNER_TEMP 'out.zip'
+          Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -Force
+          $sealed = Join-Path $env:RUNNER_TEMP 'sealed'
+          New-Item -ItemType Directory -Force -Path $sealed | Out-Null
+          . ./tools/test_seal.ps1
+          Protect-TestFile -InFile $zip -OutFile (Join-Path $sealed "$env:PART.sealed") -PublicKeyXml $env:LOG_PUBLIC_KEY
+          Remove-Item $zip -Force
+          Remove-Item $out -Recurse -Force
+
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-mac-${{ matrix.part }}
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 3
+          if-no-files-found: ignore

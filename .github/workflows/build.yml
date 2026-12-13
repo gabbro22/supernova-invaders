@@ -126,8 +126,18 @@ jobs:
           ref: ${{ vars.TEST_SOURCE_REPO != '' && inputs.ref || (inputs.ref || github.sha) }}
           fetch-depth: 1
           persist-credentials: false
+          sparse-checkout: |
+            .github
+            assets
+            native
+            presets
+            site
+            tools
 
       - name: Exclude runner work folders from Defender
+        id: rust-key
+        env:
+          TIER: ${{ matrix.tier }}
         run: |
           $ErrorActionPreference = 'Continue'
           try {
@@ -145,21 +155,15 @@ jobs:
               }
             }
           } catch { }
-
-      # Cache the pinned Rust toolchain, public crates.io index/cache/src, public ONNX text
-      # models, and ONLY scrubbed third-party compiled crates in native\target\release (mirroring
-      # tests.yml). Workspace crates, generated key files, and AUTOMATOES_* fingerprints are
-      # scrubbed and verified absent before saving; a new week starts a fresh cache.
-      - name: Rust cache key
-        id: rust-key
-        env:
-          TIER: ${{ matrix.tier }}
-        run: |
           $now = [DateTime]::UtcNow
           "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           $cacheTier = if ($env:TIER -in @('stable', 'beta')) { 'free' } elseif ($env:TIER -in @('alpha', 'solanum', 'solanum-max')) { 'paid' } else { 'dev' }
           "cache_tier=$cacheTier" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
+      # Cache the pinned Rust toolchain, public crates.io index/src, public ONNX text models,
+      # and ONLY scrubbed third-party compiled crates in native\target\release (mirroring
+      # tests.yml). Workspace crates, generated key files, and AUTOMATOES_* fingerprints are
+      # scrubbed and verified absent before saving; a new week starts a fresh cache.
       - name: Restore the Rust cache
         id: rust-cache
         uses: actions/cache/restore@v4
@@ -174,96 +178,94 @@ jobs:
           restore-keys: |
             build-release-v4-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-
             build-release-v4-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
-            build-release-v3-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-
-            build-release-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
             build-release-v4-${{ runner.os }}-
 
-      # Encrypted per-tier workspace library cache (AES-256-GCM keyed with SOURCE_TOKEN; stores
-      # zstd-compressed scrubbed deterministic library artifacts, never EXEs, wrapper crates, or
-      # per-build keys). Keyed per matrix.tier because library crates bake AUTOMATOES_BUILD_TIER
-      # and AUTOMATOES_LICENSE_ENFORCEMENT at compile time.
+      # Encrypted per-tier workspace library cache (AES-256-CBC + HMAC-SHA256 keyed with
+      # SOURCE_TOKEN; stores zstd-compressed scrubbed deterministic library artifacts + the
+      # prebuilt bundle-seal helper, never shipped EXEs, wrapper crates, or per-build keys).
+      # Keyed per matrix.tier and license_enforcement because library crates bake both at compile time.
       - name: Restore encrypted workspace cache
         id: ws-cache
         if: env.QUIET == '1'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ws-cache
-          key: build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
+          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
           restore-keys: |
-            build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
-            build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-
-            build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-
-
-      - name: Inno Setup
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ }
-          if ($iscc) { Write-Host 'Inno Setup: on the image'; exit 0 }
-          choco install innosetup --version=6.7.0 --no-progress -y *> "$env:RUNNER_TEMP\inno.log"
-          Write-Host "Inno Setup: installed (exit $LASTEXITCODE)"
-          exit $LASTEXITCODE
-
-      - name: Setup
-        run: |
-          $ErrorActionPreference = 'Continue'
-          if ($env:QUIET) {
-            & powershell -ExecutionPolicy Bypass -File tools\setup.ps1 *> "$env:RUNNER_TEMP\setup.log"
-            $code = $LASTEXITCODE
-            Write-Host "setup exit $code (output sealed)"
-            exit $code
-          }
-          & powershell -ExecutionPolicy Bypass -File tools\setup.ps1
-          exit $LASTEXITCODE
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-
 
       - name: Unpack encrypted workspace cache and sync mtimes
         id: ws-unpack
-        if: env.QUIET == '1'
         env:
           AUTOMATOES_WS_CACHE_SECRET: ${{ secrets.SOURCE_TOKEN }}
         run: |
           $ErrorActionPreference = 'Continue'
-          if (-not (Test-Path -LiteralPath 'native\bundle-seal\Cargo.toml' -PathType Leaf)) {
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ }
+          if (-not $iscc) {
+            choco install innosetup --version=6.7.0 --no-progress -y *> "$env:RUNNER_TEMP\inno.log"
+            Write-Host "Inno Setup: installed (exit $LASTEXITCODE)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($env:QUIET -ne '1' -or -not (Test-Path -LiteralPath 'native\bundle-seal\Cargo.toml' -PathType Leaf)) {
             exit 0
           }
           try {
             . .\tools\rust_build.ps1
+            . .\tools\test_seal.ps1
             $native = Join-Path $env:GITHUB_WORKSPACE 'native'
-            $null = Invoke-RustBundleSealBuild -Native $native *> "$env:RUNNER_TEMP\bundle-seal.log"
-            $builtSealer = Join-Path $native 'target\release\AutomatoesBundleSeal.exe'
-            if (-not (Test-Path -LiteralPath $builtSealer -PathType Leaf)) {
-              Write-Host 'bundle-seal build skipped; falling back to cold workspace build'
-              exit 0
-            }
+            $relDir = Join-Path $native 'target\release'
             $tempSealer = Join-Path $env:RUNNER_TEMP 'AutomatoesBundleSeal.exe'
-            Copy-Item -LiteralPath $builtSealer -Destination $tempSealer -Force
-            [IO.File]::AppendAllText($env:GITHUB_ENV, "AUTOMATOES_BUNDLE_SEAL_EXE=$tempSealer`n", [Text.UTF8Encoding]::new($false))
-            'AUTOMATOES_PRESERVE_WS_CACHE=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-
             $wsDir = Join-Path $env:RUNNER_TEMP 'ws-cache'
             $encFile = Join-Path $wsDir 'ws-cache.enc'
+            $restored = $false
             if (Test-Path -LiteralPath $encFile -PathType Leaf) {
               $tarFile = Join-Path $env:RUNNER_TEMP 'ws-cache.tar'
-              $relDir = Join-Path $native 'target\release'
               $mtimesFile = Join-Path $relDir 'ws-mtimes.json'
+              $packedSealer = Join-Path $relDir 'ws-sealer.exe'
               New-Item -ItemType Directory -Path $relDir -Force | Out-Null
               try {
-                & $tempSealer decrypt-cache --in $encFile --out $tarFile *> $null
-                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tarFile -PathType Leaf)) {
-                  & tar.exe -xf $tarFile -C $relDir *> $null
-                  if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $mtimesFile -PathType Leaf)) {
+                Unprotect-WorkspaceCache -InFile $encFile -OutFile $tarFile -Secret $env:AUTOMATOES_WS_CACHE_SECRET
+                & tar.exe -xf $tarFile -C $relDir *> $null
+                if ($LASTEXITCODE -eq 0) {
+                  if (Test-Path -LiteralPath $packedSealer -PathType Leaf) {
+                    Move-Item -LiteralPath $packedSealer -Destination $tempSealer -Force
+                  }
+                  if (-not (Test-Path -LiteralPath $tempSealer -PathType Leaf)) {
+                    $null = Invoke-RustBundleSealBuild -Native $native *> "$env:RUNNER_TEMP\bundle-seal.log"
+                    $builtSealer = Join-Path $relDir 'AutomatoesBundleSeal.exe'
+                    if (Test-Path -LiteralPath $builtSealer -PathType Leaf) {
+                      Copy-Item -LiteralPath $builtSealer -Destination $tempSealer -Force
+                    }
+                  }
+                  if ((Test-Path -LiteralPath $tempSealer -PathType Leaf) -and (Test-Path -LiteralPath $mtimesFile -PathType Leaf)) {
                     & $tempSealer sync-mtimes --repo-root $env:GITHUB_WORKSPACE --manifest $mtimesFile *> $null
                     if ($LASTEXITCODE -eq 0) {
+                      $restored = $true
                       Write-Host 'workspace cache: restored'
                     }
                   }
                 }
               } finally {
-                foreach ($tmp in @($tarFile, $mtimesFile)) {
+                foreach ($tmp in @($tarFile, $mtimesFile, $packedSealer)) {
                   if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
                 }
               }
+            }
+            if (-not (Test-Path -LiteralPath $tempSealer -PathType Leaf)) {
+              $null = Invoke-RustBundleSealBuild -Native $native *> "$env:RUNNER_TEMP\bundle-seal.log"
+              $builtSealer = Join-Path $relDir 'AutomatoesBundleSeal.exe'
+              if (Test-Path -LiteralPath $builtSealer -PathType Leaf) {
+                Copy-Item -LiteralPath $builtSealer -Destination $tempSealer -Force
+              }
+            }
+            if (Test-Path -LiteralPath $tempSealer -PathType Leaf) {
+              [IO.File]::AppendAllText($env:GITHUB_ENV, "AUTOMATOES_BUNDLE_SEAL_EXE=$tempSealer`n", [Text.UTF8Encoding]::new($false))
+              'AUTOMATOES_PRESERVE_WS_CACHE=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+              if (-not $restored) { Write-Host 'workspace cache: cold' }
             } else {
-              Write-Host 'workspace cache: cold'
+              Write-Host 'bundle-seal build skipped; falling back to cold workspace build'
             }
           } catch {
             Write-Host 'workspace cache restore skipped; continuing with cold workspace build'
@@ -364,6 +366,7 @@ jobs:
           }
           try {
             . .\tools\rust_build.ps1
+            . .\tools\test_seal.ps1
             $native = Join-Path $env:GITHUB_WORKSPACE 'native'
             Clear-ShippingRustSensitiveArtifacts -Native $native
             $relDir = Join-Path $native 'target\release'
@@ -408,28 +411,31 @@ jobs:
             $tarFile = Join-Path $env:RUNNER_TEMP 'ws-cache.tar'
             $encFile = Join-Path $wsDir 'ws-cache.enc'
             $mtimesFile = Join-Path $relDir 'ws-mtimes.json'
+            $packedSealer = Join-Path $relDir 'ws-sealer.exe'
             try {
               & $sealer save-mtimes --repo-root $env:GITHUB_WORKSPACE --manifest $mtimesFile *> $null
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $mtimesFile -PathType Leaf)) {
                 Write-Host "workspace cache: skipped (save-mtimes exit $LASTEXITCODE)"
                 exit 0
               }
+              Copy-Item -LiteralPath $sealer -Destination $packedSealer -Force
               $relPaths.Add('ws-mtimes.json')
+              $relPaths.Add('ws-sealer.exe')
               [IO.File]::WriteAllLines($listFile, $relPaths, [Text.UTF8Encoding]::new($false))
               & tar.exe --zstd -cf $tarFile -C $relDir -T $listFile *> $null
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tarFile -PathType Leaf)) {
                 Write-Host "workspace cache: skipped (tar exit $LASTEXITCODE)"
                 exit 0
               }
-              & $sealer encrypt-cache --in $tarFile --out $encFile *> $null
-              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $encFile -PathType Leaf)) {
-                Write-Host "workspace cache: skipped (encrypt exit $LASTEXITCODE)"
+              Protect-WorkspaceCache -InFile $tarFile -OutFile $encFile -Secret $env:AUTOMATOES_WS_CACHE_SECRET
+              if (-not (Test-Path -LiteralPath $encFile -PathType Leaf)) {
+                Write-Host 'workspace cache: skipped (encrypt failed)'
                 exit 0
               }
               'save=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
               Write-Host "workspace cache: sealed ($($relPaths.Count) entries)"
             } finally {
-              foreach ($tmp in @($listFile, $tarFile, $mtimesFile)) {
+              foreach ($tmp in @($listFile, $tarFile, $mtimesFile, $packedSealer)) {
                 if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
               }
             }
@@ -467,6 +473,11 @@ jobs:
               Pop-Location
             }
             Clear-ShippingRustWorkspaceArtifacts -Native $native
+            $relDir = Join-Path $native 'target\release'
+            if (Test-Path -LiteralPath $relDir -PathType Container) {
+              Get-ChildItem -LiteralPath $relDir -Recurse -Filter '*.pdb' -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+            }
             $problems = @(Get-ShippingRustCacheProblems -Native $native)
             if ($problems.Count -gt 0) {
               if ($env:QUIET) {

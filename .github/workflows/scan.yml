@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'The temporary commit with the key'
+        description: 'Temporary commit SHA with the key (40 lowercase hex characters)'
         required: true
       release:
         description: 'The temporary release with the packs'
@@ -46,9 +46,30 @@ jobs:
       run:
         shell: powershell
     steps:
+      - name: Mask source repo and validate ref
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          if (-not $env:SOURCE_REPO -or $env:SOURCE_REPO -notmatch '^[^/\s]+/[^/\s]+$') {
+            Write-Host 'Missing or invalid SOURCE_REPO secret on runner repo'
+            exit 1
+          }
+          $parts = $env:SOURCE_REPO.Split('/', 2)
+          $tokens = @($env:SOURCE_REPO, $parts[1])
+          if ($parts[0] -cne $env:GITHUB_REPOSITORY_OWNER) { $tokens += $parts[0] }
+          foreach ($token in $tokens) {
+            Write-Host "::add-mask::$token"
+            $lower = $token.ToLowerInvariant()
+            if ($lower -cne $token) { Write-Host "::add-mask::$lower" }
+          }
+          $ref = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
+          if ($ref -cnotmatch '^[0-9a-f]{40}\z') {
+            throw 'Refused ref: runner mode requires a 40-character commit SHA'
+          }
+
       - uses: actions/checkout@v4
         with:
-          repository: ${{ vars.TEST_SOURCE_REPO }}
+          repository: ${{ secrets.SOURCE_REPO }}
           token: ${{ secrets.SOURCE_TOKEN }}
           ref: ${{ inputs.ref }}
           fetch-depth: 1
@@ -71,7 +92,9 @@ jobs:
             native\target
             native\text-reader\models
           key: rust-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
-          restore-keys: rust-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+          restore-keys: |
+            rust-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-deps-${{ runner.os }}-
 
       # The crates, the profile and the linker are the rust suite's, so its cache fits. That profile
       # optimizes what reads text and compares pictures.
@@ -93,7 +116,7 @@ jobs:
       - name: Scan
         env:
           GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
-          SOURCE_REPO: ${{ vars.TEST_SOURCE_REPO }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
           RESULTS_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
           RELEASE: ${{ inputs.release }}
           PACKS: ${{ inputs.packs }}

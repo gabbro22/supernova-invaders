@@ -4,11 +4,12 @@
 # - Private source (variable TEST_RUNNER_REPO set): no job runs here, so no PR check needs the
 #   private repo's billed Actions minutes. tools\test.ps1 starts each run on the public runner
 #   repo, which runs this same file. A tools\test.ps1 run of a PR head reports to that PR itself.
-# - Runner (the public runner repo, variable TEST_SOURCE_REPO set): checks out the private repo
-#   with secret SOURCE_TOKEN, prints only the suite PASS/FAIL lines, seals the full log with the
-#   public key in variable TEST_LOG_PUBLIC_KEY (tools\test_seal.ps1) and uploads only the sealed
-#   file. Only workflow_dispatch and the nightly schedule run there. Never add pull_request_target
-#   to this file: it would hand the secrets to fork PRs.
+# - Runner (the public runner repo, variable TEST_SOURCE_REPO set to a non-empty flag): checks out
+#   the private repo from secret SOURCE_REPO with secret SOURCE_TOKEN, prints only the suite
+#   PASS/FAIL lines, seals the full log with the public key in variable TEST_LOG_PUBLIC_KEY
+#   (tools\test_seal.ps1) and uploads only the sealed file. Only workflow_dispatch (with a 40-hex
+#   commit SHA) and the nightly schedule run there. Never add pull_request_target to this file: it
+#   would hand the secrets to fork PRs.
 #
 # Jobs: plan takes the suites tools\test.ps1 planned on the PC (-Suites in test_args), or works them
 # out itself (tools\test.ps1 -ListSuites, the same selection),
@@ -42,7 +43,7 @@ on:
         required: false
         default: ''
       ref:
-        description: 'Source commit or branch to test (runner mode)'
+        description: 'Source commit SHA to test (40 lowercase hex characters required in runner mode)'
         required: false
         default: ''
       pr:
@@ -89,12 +90,36 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Mask source repo and validate ref
+        if: env.QUIET == '1'
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          if (-not $env:SOURCE_REPO -or $env:SOURCE_REPO -notmatch '^[^/\s]+/[^/\s]+$') {
+            Write-Host 'Missing or invalid SOURCE_REPO secret on runner repo'
+            exit 1
+          }
+          $parts = $env:SOURCE_REPO.Split('/', 2)
+          $tokens = @($env:SOURCE_REPO, $parts[1])
+          if ($parts[0] -cne $env:GITHUB_REPOSITORY_OWNER) { $tokens += $parts[0] }
+          foreach ($token in $tokens) {
+            Write-Host "::add-mask::$token"
+            $lower = $token.ToLowerInvariant()
+            if ($lower -cne $token) { Write-Host "::add-mask::$lower" }
+          }
+          if ($env:GITHUB_EVENT_NAME -ne 'schedule') {
+            $ref = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
+            if ($ref -cnotmatch '^[0-9a-f]{40}\z') {
+              throw 'Refused ref: runner mode requires a 40-character commit SHA'
+            }
+          }
+
       - uses: actions/checkout@v4
         if: ${{ !contains(inputs.test_args, '-Suites ') }}
         with:
-          repository: ${{ vars.TEST_SOURCE_REPO || github.repository }}
+          repository: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
           token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || (vars.TEST_SOURCE_REPO != '' && 'main') || github.sha }}
+          ref: ${{ vars.TEST_SOURCE_REPO != '' && (github.event_name == 'schedule' && 'main' || inputs.ref) || (inputs.ref || github.event.pull_request.head.sha || github.sha) }}
           # Only the tested commit: a full fetch prints every branch name of the source in the log.
           fetch-depth: 1
           persist-credentials: false
@@ -195,11 +220,35 @@ jobs:
       run:
         shell: powershell
     steps:
+      - name: Mask source repo and validate ref
+        if: env.QUIET == '1'
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          if (-not $env:SOURCE_REPO -or $env:SOURCE_REPO -notmatch '^[^/\s]+/[^/\s]+$') {
+            Write-Host 'Missing or invalid SOURCE_REPO secret on runner repo'
+            exit 1
+          }
+          $parts = $env:SOURCE_REPO.Split('/', 2)
+          $tokens = @($env:SOURCE_REPO, $parts[1])
+          if ($parts[0] -cne $env:GITHUB_REPOSITORY_OWNER) { $tokens += $parts[0] }
+          foreach ($token in $tokens) {
+            Write-Host "::add-mask::$token"
+            $lower = $token.ToLowerInvariant()
+            if ($lower -cne $token) { Write-Host "::add-mask::$lower" }
+          }
+          if ($env:GITHUB_EVENT_NAME -ne 'schedule') {
+            $ref = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
+            if ($ref -cnotmatch '^[0-9a-f]{40}\z') {
+              throw 'Refused ref: runner mode requires a 40-character commit SHA'
+            }
+          }
+
       - uses: actions/checkout@v4
         with:
-          repository: ${{ vars.TEST_SOURCE_REPO || github.repository }}
+          repository: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
           token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
-          ref: ${{ inputs.ref || github.event.pull_request.head.sha || (vars.TEST_SOURCE_REPO != '' && 'main') || github.sha }}
+          ref: ${{ vars.TEST_SOURCE_REPO != '' && (github.event_name == 'schedule' && 'main' || inputs.ref) || (inputs.ref || github.event.pull_request.head.sha || github.sha) }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -430,6 +479,25 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Mask source repo
+        id: source
+        if: env.QUIET == '1'
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          if (-not $env:SOURCE_REPO -or $env:SOURCE_REPO -notmatch '^[^/\s]+/[^/\s]+$') {
+            Write-Host 'Missing or invalid SOURCE_REPO secret on runner repo'
+            exit 1
+          }
+          $parts = $env:SOURCE_REPO.Split('/', 2)
+          $tokens = @($env:SOURCE_REPO, $parts[1])
+          if ($parts[0] -cne $env:GITHUB_REPOSITORY_OWNER) { $tokens += $parts[0] }
+          foreach ($token in $tokens) {
+            Write-Host "::add-mask::$token"
+            $lower = $token.ToLowerInvariant()
+            if ($lower -cne $token) { Write-Host "::add-mask::$lower" }
+          }
+
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
@@ -479,15 +547,23 @@ jobs:
 
       # A run a newer push cancelled says nothing: its "no result" lines are not a failure.
       - name: Report to the PR
-        if: ${{ !cancelled() && (github.event_name == 'pull_request' || inputs.pr != '') }}
+        if: ${{ !cancelled() && (env.QUIET != '1' || steps.source.outcome == 'success') && (github.event_name == 'pull_request' || inputs.pr != '') }}
         env:
           GH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
-          REPO: ${{ vars.TEST_SOURCE_REPO || github.repository }}
+          REPO: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
           PR: ${{ inputs.pr || github.event.pull_request.number }}
-          SHA: ${{ github.event.pull_request.head.sha || inputs.ref }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
           OK: ${{ steps.summary.outputs.ok }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          # Report can run even when plan rejected the dispatch. Never put its raw ref in env.
+          $sha = $env:PR_SHA
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $sha = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
+            if ($env:QUIET -and $sha -cnotmatch '^[0-9a-f]{40}\z') {
+              throw 'Refused ref: runner mode requires a 40-character commit SHA'
+            }
+          }
           $lines = @()
           if (Test-Path report/summary.txt) { $lines = @(Get-Content report/summary.txt | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
           $failed = @($lines | Where-Object { $_ -match '\sFAIL\b' } | ForEach-Object { ($_ -split '\s+')[0] })
@@ -497,7 +573,7 @@ jobs:
             $why = if ($failed.Count) { 'failed suites: ' + ($failed -join ', ') } else { 'the run did not finish, see the log' }
             $head = "orch-tests: fail $why"
           }
-          $body = (@($head, '', "Tested: $env:SHA", '', '```') + $lines + @('```', '', "Log: $env:RUN_URL")) -join "`n"
+          $body = (@($head, '', "Tested: $sha", '', '```') + $lines + @('```', '', "Log: $env:RUN_URL")) -join "`n"
           $file = "$env:RUNNER_TEMP/comment.md"
           [IO.File]::WriteAllText($file, $body, (New-Object Text.UTF8Encoding $false))
           gh pr comment $env:PR --repo $env:REPO --body-file $file

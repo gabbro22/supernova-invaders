@@ -5,10 +5,11 @@
 #   main (Dev only) and by hand. The installer is kept as a plain run artifact.
 # - Private source (variable TEST_RUNNER_REPO set): no job runs here, so no build needs the private
 #   repo's billed Actions minutes. tools\build-cloud.ps1 starts builds on the public runner repo.
-# - Runner (the public runner repo, variable TEST_SOURCE_REPO set): checks out the private repo with
-#   secret SOURCE_TOKEN, prints only a done line per tier, and seals the installer and the build
-#   log with the public key in variable TEST_LOG_PUBLIC_KEY (tools\test_seal.ps1), so nothing
-#   from the source and no build is readable there. Only workflow_dispatch runs there.
+# - Runner (the public runner repo, variable TEST_SOURCE_REPO set to a non-empty flag): checks out
+#   the private repo from secret SOURCE_REPO with secret SOURCE_TOKEN, prints only a done line per
+#   tier, and seals the installer and the build log with the public key in variable
+#   TEST_LOG_PUBLIC_KEY (tools\test_seal.ps1), so nothing from the source and no build is readable
+#   there. Only workflow_dispatch with a 40-hex commit SHA runs there.
 #
 # tools\setup-test-runner.ps1 copies this file to the runner repo next to tests.yml. Releases still
 # go through tools\publish.ps1.
@@ -25,7 +26,7 @@ on:
         required: false
         default: 'stable,beta,alpha,dev'
       ref:
-        description: 'Source commit or branch to build (runner mode)'
+        description: 'Source commit SHA to build (40 lowercase hex characters required in runner mode)'
         required: false
         default: ''
       build_label:
@@ -63,8 +64,15 @@ jobs:
         id: plan
         shell: pwsh
         env:
+          QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
           TIERS: ${{ github.event_name == 'push' && 'dev' || inputs.tiers }}
         run: |
+          if ($env:QUIET) {
+            $ref = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
+            if ($ref -cnotmatch '^[0-9a-f]{40}\z') {
+              throw 'Refused ref: runner mode requires a 40-character commit SHA'
+            }
+          }
           $tiers = @("$env:TIERS" -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
           if (-not $tiers.Count) { $tiers = @('stable', 'beta', 'alpha', 'dev') }
           $bad = @($tiers | Where-Object { $_ -notin @('stable', 'beta', 'solanum', 'solanum-max', 'alpha', 'dev') })
@@ -89,11 +97,33 @@ jobs:
       # Runner mode: nothing from the source may reach the public log.
       QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
     steps:
+      - name: Mask source repo and validate ref
+        if: env.QUIET == '1'
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          if (-not $env:SOURCE_REPO -or $env:SOURCE_REPO -notmatch '^[^/\s]+/[^/\s]+$') {
+            Write-Host 'Missing or invalid SOURCE_REPO secret on runner repo'
+            exit 1
+          }
+          $parts = $env:SOURCE_REPO.Split('/', 2)
+          $tokens = @($env:SOURCE_REPO, $parts[1])
+          if ($parts[0] -cne $env:GITHUB_REPOSITORY_OWNER) { $tokens += $parts[0] }
+          foreach ($token in $tokens) {
+            Write-Host "::add-mask::$token"
+            $lower = $token.ToLowerInvariant()
+            if ($lower -cne $token) { Write-Host "::add-mask::$lower" }
+          }
+          $ref = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
+          if ($ref -cnotmatch '^[0-9a-f]{40}\z') {
+            throw 'Refused ref: runner mode requires a 40-character commit SHA'
+          }
+
       - uses: actions/checkout@v4
         with:
-          repository: ${{ vars.TEST_SOURCE_REPO || github.repository }}
+          repository: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
           token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
-          ref: ${{ inputs.ref || (vars.TEST_SOURCE_REPO != '' && 'main') || github.sha }}
+          ref: ${{ vars.TEST_SOURCE_REPO != '' && inputs.ref || (inputs.ref || github.sha) }}
           fetch-depth: 1
           persist-credentials: false
 

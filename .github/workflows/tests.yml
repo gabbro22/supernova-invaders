@@ -208,7 +208,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.plan.outputs.suites) }}
-    runs-on: ${{ (matrix.suite == 'site' || ((matrix.suite == 'bridge' || matrix.suite == 'vault') && (github.event_name == 'schedule' || contains(needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
+    runs-on: windows-latest
     timeout-minutes: 120
     env:
       # One suite per runner: nothing else runs here.
@@ -218,7 +218,7 @@ jobs:
       QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
     defaults:
       run:
-        shell: pwsh
+        shell: powershell
     steps:
       - name: Mask source repo and validate ref
         if: env.QUIET == '1'
@@ -253,7 +253,6 @@ jobs:
           persist-credentials: false
 
       - name: Exclude runner work folders from Defender
-        if: runner.os == 'Windows'
         run: |
           $ErrorActionPreference = 'Continue'
           try {
@@ -313,24 +312,9 @@ jobs:
       - name: Rust cache key
         id: rust-key
         if: startsWith(matrix.suite, 'rust')
-        env:
-          SUITE: ${{ matrix.suite }}
         run: |
           $now = [DateTime]::UtcNow
-          $week = "$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))"
-          $bucket = "$($now.ToString('yyyyMMdd'))-$([int][Math]::Floor($now.Hour / 4))"
-          $family = if ($env:SUITE -like 'rust-slow*') {
-            'rust-slow'
-          } elseif ($env:SUITE -like 'rust-lint*') {
-            'rust-lint'
-          } elseif ($env:SUITE -eq 'rust-bench') {
-            'rust'
-          } else {
-            $env:SUITE
-          }
-          "week=$week" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-          "bucket=$bucket" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-          "family=$family" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Restore the Rust cache
         id: rust-cache
@@ -343,50 +327,23 @@ jobs:
             ~\.cargo\registry\cache
             native\target
             native\text-reader\models
-          key: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
+          key: ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
           restore-keys: |
-            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
-
-      - name: Set up sccache
-        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
-        uses: mozilla-actions/sccache-action@v0.0.9
-
-      - name: Restore sccache
-        id: sccache-cache
-        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: rust-sccache-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ steps.rust-key.outputs.bucket }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
-          restore-keys: |
-            rust-sccache-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            rust-sccache-rust-window-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            rust-sccache-rust-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-
-      - name: Enable sccache
-        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
-        run: |
-          if (Get-Command sccache -ErrorAction SilentlyContinue) {
-            $sccacheDir = Join-Path $env:RUNNER_TEMP 'sccache'
-            New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
-            "RUSTC_WRAPPER=sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-            "SCCACHE_DIR=$sccacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-            "SCCACHE_CACHE_SIZE=600M" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-          }
+            ${{ matrix.suite }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            ${{ matrix.suite }}-deps-${{ runner.os }}-
 
       - name: Cache bridge npm dependencies
         if: matrix.suite == 'bridge'
         uses: actions/cache@v4
         with:
           path: |
-            tools/discord-agent-mcp/node_modules
-            ${{ runner.temp }}/t3-bridge-0.6.1
+            tools\discord-agent-mcp\node_modules
+            ${{ runner.temp }}\t3-bridge-0.6.1
           key: bridge-npm-${{ runner.os }}-${{ hashFiles('tools/discord-agent-mcp/package-lock.json', 'tools/test.ps1') }}
           restore-keys: bridge-npm-${{ runner.os }}-
 
       - name: Setup
-        if: matrix.suite == 'tools-deep'
+        if: ${{ !startsWith(matrix.suite, 'rust') && matrix.suite != 'bridge' }}
         run: |
           $ErrorActionPreference = 'Continue'
           if ($env:QUIET) {
@@ -407,39 +364,28 @@ jobs:
           # GitHub's powershell shell sets Stop, and 2>&1 turns any stderr line of the run (a
           # faulthandler dump, a warning) into a terminating error that kills the whole run.
           $ErrorActionPreference = 'Continue'
-          $isUnix = ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix)
+          $testArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\test.ps1', '-Local')
           $extraArgs = @("$env:JOB_ARGS" -split '\s+' | Where-Object { $_ })
           # Non-Rust suites were already selected by plan and skip Fetch main, so omit -Changed.
           if (-not $env:SUITE.StartsWith('rust')) {
             $extraArgs = @($extraArgs | Where-Object { $_ -ine '-Changed' })
           }
-          $log = Join-Path $env:RUNNER_TEMP 'test.log'
-          if ($isUnix) {
-            $testArgs = @('-NoProfile', '-File', 'tools/test.ps1', '-Local') + $extraArgs + @('-Only', $env:SUITE)
-            if ($env:QUIET) {
-              & pwsh @testArgs *> $log
-              $code = $LASTEXITCODE
-            } else {
-              & pwsh @testArgs 2>&1 | Tee-Object -FilePath $log
-              $code = $LASTEXITCODE
-            }
+          $testArgs += $extraArgs
+          $testArgs += @('-Only', $env:SUITE)
+          $log = "$env:RUNNER_TEMP\test.log"
+          if ($env:QUIET) {
+            & powershell @testArgs *> $log
+            $code = $LASTEXITCODE
           } else {
-            $testArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\test.ps1', '-Local') + $extraArgs + @('-Only', $env:SUITE)
-            if ($env:QUIET) {
-              & powershell @testArgs *> $log
-              $code = $LASTEXITCODE
-            } else {
-              & powershell @testArgs 2>&1 | Tee-Object -FilePath $log
-              $code = $LASTEXITCODE
-            }
+            & powershell @testArgs 2>&1 | Tee-Object -FilePath $log
+            $code = $LASTEXITCODE
           }
           # This suite's lines (ocr has two) without the run total; the report job joins them.
           $lines = @()
           if (Test-Path $log) { $lines = @(Get-Content $log | Where-Object { $_ -match '^\s+\S+\s+(PASS|FAIL)\b' -and $_ -notmatch '^\s+total\s' }) }
           if ($env:QUIET) { $lines | ForEach-Object { Write-Host $_ } }
-          $summaryDir = Join-Path $env:RUNNER_TEMP 'summary'
-          New-Item -ItemType Directory -Force -Path $summaryDir | Out-Null
-          [IO.File]::WriteAllLines((Join-Path $summaryDir "$env:SUITE.txt"), [string[]]$lines)
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\summary" | Out-Null
+          [IO.File]::WriteAllLines("$env:RUNNER_TEMP\summary\$env:SUITE.txt", [string[]]$lines)
           exit $code
 
       - name: Keep the suite lines
@@ -453,7 +399,7 @@ jobs:
 
       - name: Keep only third-party crates for the Rust cache
         id: rust-trim
-        if: always() && startsWith(matrix.suite, 'rust') && matrix.suite == steps.rust-key.outputs.family && steps.rust-cache.outputs.cache-hit != 'true'
+        if: always() && startsWith(matrix.suite, 'rust') && steps.rust-cache.outputs.cache-hit != 'true'
         run: |
           $ErrorActionPreference = 'Continue'
           # test.ps1 leaves this file once every third-party crate is built. Without it the cache
@@ -478,13 +424,6 @@ jobs:
             native\text-reader\models
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
-      - name: Save sccache
-        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && (matrix.suite == 'rust' || matrix.suite == 'rust-engine' || matrix.suite == 'rust-window' || matrix.suite == 'rust-dev-editor' || matrix.suite == 'rust-slow')
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-
       - name: Seal the test reports
         if: always() && env.QUIET == '1'
         env:
@@ -492,19 +431,17 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $stage = Join-Path $env:RUNNER_TEMP 'report'
+          $stage = "$env:RUNNER_TEMP\report"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          foreach ($f in @((Join-Path $env:RUNNER_TEMP 'test.log'), (Join-Path $env:RUNNER_TEMP 'setup.log'))) {
+          foreach ($f in @("$env:RUNNER_TEMP\test.log", "$env:RUNNER_TEMP\setup.log")) {
             if (Test-Path $f) { Copy-Item $f $stage }
           }
-          $testRunsDir = Join-Path 'report' 'test-runs'
-          if (Test-Path $testRunsDir) { Copy-Item $testRunsDir (Join-Path $stage 'test-runs') -Recurse }
-          $zip = Join-Path $env:RUNNER_TEMP 'report.zip'
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
-          $sealedDir = Join-Path $env:RUNNER_TEMP 'sealed'
-          New-Item -ItemType Directory -Force -Path $sealedDir | Out-Null
-          . ./tools/test_seal.ps1
-          Protect-TestFile -InFile $zip -OutFile (Join-Path $sealedDir "$env:SUITE.sealed") -PublicKeyXml $env:LOG_PUBLIC_KEY
+          if (Test-Path report\test-runs) { Copy-Item report\test-runs "$stage\test-runs" -Recurse }
+          $zip = "$env:RUNNER_TEMP\report.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\sealed" | Out-Null
+          . .\tools\test_seal.ps1
+          Protect-TestFile -InFile $zip -OutFile "$env:RUNNER_TEMP\sealed\$env:SUITE.sealed" -PublicKeyXml $env:LOG_PUBLIC_KEY
           Remove-Item $zip, $stage -Recurse -Force
 
       - name: Keep the sealed test reports

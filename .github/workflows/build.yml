@@ -126,13 +126,6 @@ jobs:
           ref: ${{ vars.TEST_SOURCE_REPO != '' && inputs.ref || (inputs.ref || github.sha) }}
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: |
-            .github
-            assets
-            native
-            presets
-            site
-            tools
 
       - name: Exclude runner work folders from Defender
         id: rust-key

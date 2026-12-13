@@ -184,7 +184,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ws-cache
-          key: build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**') }}
+          key: build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
           restore-keys: |
             build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
             build-ws-v1-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
@@ -232,7 +232,7 @@ jobs:
             }
             $tempSealer = Join-Path $env:RUNNER_TEMP 'AutomatoesBundleSeal.exe'
             Copy-Item -LiteralPath $builtSealer -Destination $tempSealer -Force
-            "AUTOMATOES_BUNDLE_SEAL_EXE=$tempSealer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "AUTOMATOES_BUNDLE_SEAL_EXE=$tempSealer`n", [Text.UTF8Encoding]::new($false))
             'AUTOMATOES_PRESERVE_WS_CACHE=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
 
             $wsDir = Join-Path $env:RUNNER_TEMP 'ws-cache'
@@ -355,6 +355,7 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $sealer = "$env:AUTOMATOES_BUNDLE_SEAL_EXE"
           if (-not $sealer -or -not (Test-Path -LiteralPath $sealer -PathType Leaf)) {
+            Write-Host 'workspace cache: skipped (no sealer)'
             exit 0
           }
           try {
@@ -393,6 +394,7 @@ jobs:
               }
             }
             if ($relPaths.Count -eq 0) {
+              Write-Host 'workspace cache: skipped (no lib artifacts)'
               exit 0
             }
             $wsDir = Join-Path $env:RUNNER_TEMP 'ws-cache'
@@ -404,15 +406,24 @@ jobs:
             $mtimesFile = Join-Path $relDir 'ws-mtimes.json'
             try {
               & $sealer save-mtimes --repo-root $env:GITHUB_WORKSPACE --manifest $mtimesFile *> $null
-              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $mtimesFile -PathType Leaf)) { exit 0 }
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $mtimesFile -PathType Leaf)) {
+                Write-Host "workspace cache: skipped (save-mtimes exit $LASTEXITCODE)"
+                exit 0
+              }
               $relPaths.Add('ws-mtimes.json')
               [IO.File]::WriteAllLines($listFile, $relPaths, [Text.UTF8Encoding]::new($false))
               & tar.exe -cf $tarFile -C $relDir -T $listFile *> $null
-              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tarFile -PathType Leaf)) { exit 0 }
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tarFile -PathType Leaf)) {
+                Write-Host "workspace cache: skipped (tar exit $LASTEXITCODE)"
+                exit 0
+              }
               & $sealer encrypt-cache --in $tarFile --out $encFile *> $null
-              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $encFile -PathType Leaf)) { exit 0 }
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $encFile -PathType Leaf)) {
+                Write-Host "workspace cache: skipped (encrypt exit $LASTEXITCODE)"
+                exit 0
+              }
               'save=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-              Write-Host 'workspace cache: sealed'
+              Write-Host "workspace cache: sealed ($($relPaths.Count) entries)"
             } finally {
               foreach ($tmp in @($listFile, $tarFile, $mtimesFile)) {
                 if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }

@@ -167,34 +167,32 @@ jobs:
           path: |
             ~\.rustup\toolchains\1.*
             ~\.cargo\registry\index
-            ~\.cargo\registry\cache
             ~\.cargo\registry\src
             native\text-reader\models
             native\target\release
-          key: build-release-v3-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          key: build-release-v4-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
           restore-keys: |
+            build-release-v4-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-
+            build-release-v4-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
             build-release-v3-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-
             build-release-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
-            build-release-v3-${{ runner.os }}-alpha-${{ steps.rust-key.outputs.week }}-
-            build-release-v3-${{ runner.os }}-beta-${{ steps.rust-key.outputs.week }}-
-            build-release-v3-${{ runner.os }}-dev-${{ steps.rust-key.outputs.week }}-
-            build-release-v3-${{ runner.os }}-
+            build-release-v4-${{ runner.os }}-
 
-      # Encrypted per-feature-group workspace library cache (AES-256-GCM keyed with SOURCE_TOKEN;
-      # stores only scrubbed deterministic library artifacts, never EXEs, wrapper crates, or
-      # per-build keys). Free (stable/beta), paid (alpha/solanum/solanum-max), and dev each share
-      # identical deterministic library crates so publishing any tier warms its sibling tiers too.
+      # Encrypted per-tier workspace library cache (AES-256-GCM keyed with SOURCE_TOKEN; stores
+      # zstd-compressed scrubbed deterministic library artifacts, never EXEs, wrapper crates, or
+      # per-build keys). Keyed per matrix.tier because library crates bake AUTOMATOES_BUILD_TIER
+      # and AUTOMATOES_LICENSE_ENFORCEMENT at compile time.
       - name: Restore encrypted workspace cache
         id: ws-cache
         if: env.QUIET == '1'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ws-cache
-          key: build-ws-v1-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
+          key: build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
           restore-keys: |
-            build-ws-v1-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
-            build-ws-v1-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-
-            build-ws-v1-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-
+            build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
+            build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-
+            build-ws-v2-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-
 
       - name: Inno Setup
         run: |
@@ -418,7 +416,7 @@ jobs:
               }
               $relPaths.Add('ws-mtimes.json')
               [IO.File]::WriteAllLines($listFile, $relPaths, [Text.UTF8Encoding]::new($false))
-              & tar.exe -cf $tarFile -C $relDir -T $listFile *> $null
+              & tar.exe --zstd -cf $tarFile -C $relDir -T $listFile *> $null
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tarFile -PathType Leaf)) {
                 Write-Host "workspace cache: skipped (tar exit $LASTEXITCODE)"
                 exit 0
@@ -492,7 +490,6 @@ jobs:
           path: |
             ~\.rustup\toolchains\1.*
             ~\.cargo\registry\index
-            ~\.cargo\registry\cache
             ~\.cargo\registry\src
             native\text-reader\models
             native\target\release

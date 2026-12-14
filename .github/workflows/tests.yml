@@ -245,16 +245,9 @@ jobs:
             }
           }
 
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
-          token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
-          ref: ${{ vars.TEST_SOURCE_REPO != '' && (github.event_name == 'schedule' && 'main' || inputs.ref) || (inputs.ref || github.event.pull_request.head.sha || github.sha) }}
-          fetch-depth: 1
-          persist-credentials: false
-
       - name: Exclude runner work folders from Defender
         if: runner.os == 'Windows'
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
           try {
@@ -273,8 +266,16 @@ jobs:
             }
           } catch { }
 
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
+          token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
+          ref: ${{ vars.TEST_SOURCE_REPO != '' && (github.event_name == 'schedule' && 'main' || inputs.ref) || (inputs.ref || github.event.pull_request.head.sha || github.sha) }}
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Fetch main for -Changed
-        if: ${{ (contains(needs.plan.outputs.args, '-Changed') && startsWith(matrix.suite, 'rust')) || matrix.suite == 'tools' || matrix.suite == 'tools-2' }}
+        if: ${{ (!contains(needs.plan.outputs.args, '-RustCrates ') && contains(needs.plan.outputs.args, '-Changed') && startsWith(matrix.suite, 'rust')) || matrix.suite == 'tools' || matrix.suite == 'tools-2' }}
         env:
           FETCH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
         run: |
@@ -324,16 +325,30 @@ jobs:
           $bucket = $now.ToString('yyyyMMdd')
           $family = if ($env:SUITE -like 'rust-slow*') {
             'rust-slow'
-          } elseif ($env:SUITE -like 'rust-lint*') {
+          } elseif ($env:SUITE -like 'rust-window*' -or $env:SUITE -like 'rust-dev-editor*') {
+            'rust-window'
+          } elseif ($env:SUITE -like 'rust-engine*') {
+            'rust-engine'
+          } elseif ($env:SUITE -eq 'rust-lint-window') {
             'rust-lint'
+          } elseif ($env:SUITE -like 'rust-lint-shipped*') {
+            'rust-lint-shipped'
           } elseif ($env:SUITE -eq 'rust-bench') {
             'rust'
           } else {
             $env:SUITE
           }
+          $saver = if ($family -eq 'rust-lint') {
+            'rust-lint-window'
+          } elseif ($family -eq 'rust-lint-shipped') {
+            'rust-lint-shipped-2'
+          } else {
+            $family
+          }
           "week=$week" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "bucket=$bucket" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "family=$family" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "saver=$saver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Restore the Rust cache
         id: rust-cache
@@ -346,29 +361,30 @@ jobs:
             ~\.cargo\registry\cache
             native\target
             native\text-reader\models
-          key: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
+          key: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
           restore-keys: |
             ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
             ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
+            rust-lint-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
 
       - name: Set up sccache
-        if: startsWith(matrix.suite, 'rust') && matrix.suite != 'rust-lint'
+        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
         uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Restore sccache
         id: sccache-cache
-        if: startsWith(matrix.suite, 'rust') && matrix.suite != 'rust-lint'
+        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\sccache
-          key: rust-sccache-v2-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ steps.rust-key.outputs.bucket }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
+          key: rust-sccache-v3-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ steps.rust-key.outputs.bucket }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
           restore-keys: |
-            rust-sccache-v2-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            rust-sccache-v2-rust-window-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            rust-sccache-v2-rust-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-rust-window-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-rust-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
 
       - name: Enable sccache
-        if: startsWith(matrix.suite, 'rust') && matrix.suite != 'rust-lint'
+        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
         env:
           SUITE: ${{ matrix.suite }}
         run: |
@@ -376,16 +392,14 @@ jobs:
             $sccacheDir = Join-Path $env:RUNNER_TEMP 'sccache'
             New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
             $env:SCCACHE_DIR = $sccacheDir
-            $env:SCCACHE_CACHE_SIZE = '350M'
+            $env:SCCACHE_CACHE_SIZE = '750M'
             # Start the sccache server outside test_job.psm1's job object so it persists across
             # cargo invocations and reports real hit-rate stats at the end of the job.
             sccache --start-server *> $null
             "RUSTC_WRAPPER=sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
             "SCCACHE_DIR=$sccacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-            "SCCACHE_CACHE_SIZE=350M" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-            if ($env:SUITE -ne 'rust-lint-shipped') {
-              "AUTOMATOES_DETERMINISTIC_TEST_BUILD=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-            }
+            "SCCACHE_CACHE_SIZE=750M" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+            "AUTOMATOES_DETERMINISTIC_TEST_BUILD=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
           }
 
       - name: Cache bridge npm dependencies
@@ -422,8 +436,17 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $isUnix = ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix)
           $extraArgs = @("$env:JOB_ARGS" -split '\s+' | Where-Object { $_ })
-          # Non-Rust suites were already selected by plan and skip Fetch main, so omit -Changed.
+          # Non-Rust suites were already selected by plan and skip Fetch main, so omit -Changed and -RustCrates.
+          # Rust suites with precomputed -RustCrates also skip Fetch main and omit -Changed.
           if (-not $env:SUITE.StartsWith('rust')) {
+            $filteredArgs = @()
+            for ($i = 0; $i -lt $extraArgs.Count; $i++) {
+              if ($extraArgs[$i] -ieq '-Changed') { continue }
+              if ($extraArgs[$i] -ieq '-RustCrates') { $i++; continue }
+              $filteredArgs += $extraArgs[$i]
+            }
+            $extraArgs = $filteredArgs
+          } elseif ($extraArgs -contains '-RustCrates') {
             $extraArgs = @($extraArgs | Where-Object { $_ -ine '-Changed' })
           }
           $log = Join-Path $env:RUNNER_TEMP 'test.log'
@@ -463,59 +486,6 @@ jobs:
           path: ${{ runner.temp }}/summary/
           retention-days: 1
           if-no-files-found: ignore
-
-      - name: Keep only third-party crates for the Rust cache
-        id: rust-trim
-        if: always() && startsWith(matrix.suite, 'rust') && matrix.suite == steps.rust-key.outputs.family && steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
-          $ErrorActionPreference = 'Continue'
-          # test.ps1 leaves this file once every third-party crate is built. Without it the cache
-          # would be kept half filled, and a cache is never replaced under the same key.
-          if (-not (Test-Path "$env:RUNNER_TEMP\rust-dependencies-built")) { exit 0 }
-          Set-Location native
-          $packages = @((cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { $_.name })
-          cargo clean --locked @($packages | ForEach-Object { '-p'; $_ }) *> $null
-          if ($LASTEXITCODE -ne 0) { exit 0 }
-          "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-          exit 0
-
-      - name: Save the Rust cache
-        if: always() && steps.rust-trim.outputs.save == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~\.rustup\toolchains\1.*
-            ~\.cargo\registry\index
-            ~\.cargo\registry\cache
-            native\target
-            native\text-reader\models
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-
-      - name: Save sccache
-        if: always() && startsWith(matrix.suite, 'rust') && matrix.suite != 'rust-lint' && steps.sccache-cache.outputs.cache-hit != 'true' && (matrix.suite == 'rust' || matrix.suite == 'rust-engine' || matrix.suite == 'rust-window' || matrix.suite == 'rust-dev-editor' || matrix.suite == 'rust-slow' || matrix.suite == 'rust-lint-shipped')
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-
-      - name: Prune superseded sccache entries
-        if: always() && startsWith(matrix.suite, 'rust') && matrix.suite != 'rust-lint' && steps.sccache-cache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREFIX: rust-sccache-v2-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-
-          KEEP_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-        run: |
-          $ErrorActionPreference = 'Continue'
-          try {
-            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $raw) {
-              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
-              foreach ($old in $entries) {
-                & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
-              }
-            }
-          } catch { }
-          exit 0
 
       - name: Seal the test reports
         if: always() && env.QUIET == '1'
@@ -559,6 +529,78 @@ jobs:
             ${{ runner.temp }}/test.log
           retention-days: 1
           if-no-files-found: ignore
+
+      - name: Keep only third-party crates for the Rust cache
+        id: rust-trim
+        if: always() && startsWith(matrix.suite, 'rust') && matrix.suite == steps.rust-key.outputs.saver && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # test.ps1 leaves this file once every third-party crate is built. Without it the cache
+          # would be kept half filled, and a cache is never replaced under the same key.
+          if (-not (Test-Path "$env:RUNNER_TEMP\rust-dependencies-built")) { exit 0 }
+          Set-Location native
+          $packages = @((cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { $_.name })
+          cargo clean --locked @($packages | ForEach-Object { '-p'; $_ }) *> $null
+          if ($LASTEXITCODE -ne 0) { exit 0 }
+          "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          exit 0
+
+      - name: Save the Rust cache
+        if: always() && steps.rust-trim.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            native\target
+            native\text-reader\models
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded Rust deps caches
+        if: always() && steps.rust-trim.outputs.save == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
+          KEEP_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+              foreach ($old in $entries) {
+                & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+              }
+            }
+          } catch { }
+          exit 0
+
+      - name: Save sccache
+        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.family
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded sccache entries
+        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.family
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: rust-sccache-v3-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-
+          KEEP_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+              foreach ($old in $entries) {
+                & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+              }
+            }
+          } catch { }
+          exit 0
 
   report:
     needs: [plan, test]

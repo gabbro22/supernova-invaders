@@ -389,14 +389,14 @@ jobs:
             $sigPath = Join-Path $appDir 'manifest.sig'
             if (-not (Wait-DraftAsset 'manifest.sig' $sigPath 90)) { throw 'Timed out waiting for manifest.sig on draft release' }
             if ($info.helperPubHex) {
-              @'
-              const fs = require('fs'), crypto = require('crypto');
-              const [mPath, sPath, pubHex] = process.argv.slice(2);
-              const pub = Buffer.from(pubHex, 'hex');
-              const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pub]), format: 'der', type: 'spki' });
-              const msg = Buffer.concat([Buffer.from('automatoes-manifest\n'), fs.readFileSync(mPath)]);
-              if (!crypto.verify(null, msg, key, fs.readFileSync(sPath))) throw new Error('Invalid manifest.sig');
-              '@ | node - $manifestPath $sigPath $info.helperPubHex
+              @(
+                'const fs = require("fs"), crypto = require("crypto");'
+                'const [mPath, sPath, pubHex] = process.argv.slice(2);'
+                'const pub = Buffer.from(pubHex, "hex");'
+                'const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pub]), format: "der", type: "spki" });'
+                'const msg = Buffer.concat([Buffer.from("automatoes-manifest\n"), fs.readFileSync(mPath)]);'
+                'if (!crypto.verify(null, msg, key, fs.readFileSync(sPath))) throw new Error("Invalid manifest.sig");'
+              ) -join "`n" | node - $manifestPath $sigPath $info.helperPubHex
               if ($LASTEXITCODE -ne 0) { throw 'manifest.sig failed Ed25519 verification against helper public key' }
             }
           }
@@ -706,14 +706,14 @@ jobs:
                 if (-not (Test-Path -LiteralPath $keySource -PathType Leaf)) {
                   $keySource = Join-Path $env:GITHUB_WORKSPACE 'native\session-helper\build.rs'
                 }
-                @'
-                const fs = require('fs'), crypto = require('crypto');
-                const raw = fs.readFileSync(process.argv[4], 'utf8').match(/const RAW_RELEASE_KEY: \[u8; 32\] = \[([^\]]+)\]/)[1];
-                const pub = Buffer.from(raw.match(/0x[0-9a-f]{2}/gi).map(Number));
-                const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100','hex'), pub]), format: 'der', type: 'spki' });
-                const msg = Buffer.concat([Buffer.from('automatoes-manifest\n'), fs.readFileSync(process.argv[2])]);
-                if (!crypto.verify(null, msg, key, fs.readFileSync(process.argv[3]))) throw Error('Invalid manifest signature');
-                '@ | node - $manifestPath $sigPath $keySource
+                @(
+                  'const fs = require("fs"), crypto = require("crypto");'
+                  'const raw = fs.readFileSync(process.argv[4], "utf8").match(/const RAW_RELEASE_KEY: \[u8; 32\] = \[([^\]]+)\]/)[1];'
+                  'const pub = Buffer.from(raw.match(/0x[0-9a-f]{2}/gi).map(Number));'
+                  'const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pub]), format: "der", type: "spki" });'
+                  'const msg = Buffer.concat([Buffer.from("automatoes-manifest\n"), fs.readFileSync(process.argv[2])]);'
+                  'if (!crypto.verify(null, msg, key, fs.readFileSync(process.argv[3]))) throw Error("Invalid manifest signature");'
+                ) -join "`n" | node - $manifestPath $sigPath $keySource
                 if ($LASTEXITCODE -ne 0) { throw 'manifest.sig verification failed' }
                 $appVer = if ($env:BUILD_LABEL -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { (Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'VERSION') -Raw).Trim() }
                 $setupPath = Get-AppSetupPath -RepoRoot $env:GITHUB_WORKSPACE -Tier $env:TIER -BuildLabel $env:BUILD_LABEL -AppVersion $appVer

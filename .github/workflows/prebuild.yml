@@ -12,7 +12,9 @@ run-name: ${{ inputs.run_key || 'prebuild-check' }}
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # Off-boundary backup cron; the reliable 5-minute heartbeat is driven via workflow_dispatch
+    # by automatoes-share's Cloudflare Cron Trigger (worker.js triggerPrebuildHeartbeat).
+    - cron: '7,37 * * * *'
   workflow_dispatch:
     inputs:
       ref:
@@ -38,7 +40,7 @@ permissions:
 
 concurrency:
   group: prebuild-main
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -422,6 +424,13 @@ jobs:
           $code = $LASTEXITCODE
           $ErrorActionPreference = 'Stop'
           if ($code -ne 0) {
+            if ($env:LOG_PUBLIC_KEY -and (Test-Path -LiteralPath $log -PathType Leaf)) {
+              $failDir = Join-Path $env:RUNNER_TEMP 'prebuild-fail-log'
+              New-Item -ItemType Directory -Force -Path $failDir | Out-Null
+              try {
+                Protect-TestFile -InFile $log -OutFile (Join-Path $failDir "prebuild-log-$($env:TIER).sealed") -PublicKeyXml $env:LOG_PUBLIC_KEY
+              } catch { }
+            }
             Write-Host ("  {0,-11} FAIL {1,7:N0}s" -f $env:TIER, $clock.Elapsed.TotalSeconds)
             exit 1
           }
@@ -512,6 +521,16 @@ jobs:
 
           Remove-Item -LiteralPath $bundleDir, $bundleTar, $metaStage, $metaZip -Recurse -Force -ErrorAction SilentlyContinue
           Write-Host ("  {0,-11} PASS {1,7:N0}s" -f $env:TIER, $clock.Elapsed.TotalSeconds)
+
+      - name: Upload sealed failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-log-${{ matrix.tier }}
+          path: ${{ runner.temp }}/prebuild-fail-log/
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: ignore
 
       - name: Upload encrypted pre-build bundle
         uses: actions/upload-artifact@v4

@@ -1,0 +1,646 @@
+# Automatically pre-builds upcoming release installers in the background whenever main moves on
+# the public runner repo ($0 billed minutes on the private source repo). When tools\publish.ps1
+# runs, a matching pre-build skips compilation and smoke-testing completely and finalizes in
+# ~15-25 seconds via build.yml's finalize-fast / finalize-pack jobs.
+#
+# Security: runs ONLY in runner mode (vars.TEST_SOURCE_REPO != ''). Masks SOURCE_REPO before every
+# API call and checkout, encrypts staged build folders with SOURCE_TOKEN (Protect-WorkspaceCache),
+# and seals tiny manifest/record metadata with TEST_LOG_PUBLIC_KEY (Protect-TestFile). No plaintext
+# binaries, logs, or private names ever reach public runner artifacts or logs.
+name: prebuild
+run-name: ${{ inputs.run_key || 'prebuild-check' }}
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Optional 40-hex commit SHA on main (empty: latest main)'
+        required: false
+        default: ''
+      tiers:
+        description: 'Comma list of tiers to pre-build (default: beta,alpha,solanum,solanum-max)'
+        required: false
+        default: 'beta,alpha,solanum,solanum-max'
+      force:
+        description: 'Set true to rebuild even if a matching pre-build already exists'
+        required: false
+        default: 'false'
+      run_key:
+        description: 'Optional display title'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: prebuild-main
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    if: vars.TEST_SOURCE_REPO != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+      sha: ${{ steps.check.outputs.sha }}
+      code_hash: ${{ steps.check.outputs.code_hash }}
+      tiers: ${{ steps.check.outputs.tiers }}
+      build_labels: ${{ steps.check.outputs.build_labels }}
+      prebuild_key: ${{ steps.check.outputs.prebuild_key }}
+    steps:
+      - name: Mask source repo and plan pre-build
+        id: check
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'kimberlite22/automatoes-release' }}
+          RELEASE_UPLOAD_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TIERS: ${{ inputs.tiers || 'beta,alpha,solanum,solanum-max' }}
+          INPUT_FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SOURCE_REPO" ] || ! [[ "$SOURCE_REPO" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+            echo "Missing or invalid SOURCE_REPO secret"
+            exit 1
+          fi
+          owner="${SOURCE_REPO%%/*}"
+          slug="${SOURCE_REPO#*/}"
+          for tok in "$SOURCE_REPO" "$slug" "$owner"; do
+            [ -n "$tok" ] || continue
+            echo "::add-mask::$tok"
+            lower="$(echo "$tok" | tr '[:upper:]' '[:lower:]')"
+            [ "$lower" != "$tok" ] && echo "::add-mask::$lower"
+          done
+
+          if [ -z "$RELEASE_UPLOAD_TOKEN" ]; then
+            echo "Pre-build skipped: RELEASE_UPLOAD_TOKEN is not configured yet"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          node - <<'NODE'
+          const crypto = require('crypto');
+          const fs = require('fs');
+
+          async function ghJson(url, token) {
+            const res = await fetch(url, {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'User-Agent': 'Automatoes-Prebuild/1.0',
+              },
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+            return res.json();
+          }
+
+          function verKey(v) {
+            const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v);
+            if (!m) return null;
+            return m.slice(1).map((n) => Number(n).toString().padStart(6, '0')).join('');
+          }
+
+          function nextTagForTier(tier, repoVersion, existingTags) {
+            const flavorMap = { beta: 'beta', alpha: 'alpha', solanum: 'solanum', 'solanum-max': 'solanum-max', dev: 'test' };
+            const flavor = flavorMap[tier];
+            if (!flavor) return `v${repoVersion}`;
+            const esc = flavor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const re = new RegExp(`^v(\\d+\\.\\d+\\.\\d+)-${esc}\\.(\\d+)$`);
+            let bestVersion = repoVersion;
+            let bestKey = verKey(repoVersion);
+            for (const tag of existingTags) {
+              const m = re.exec(tag);
+              if (!m) continue;
+              const k = verKey(m[1]);
+              if (k && k > bestKey) {
+                bestKey = k;
+                bestVersion = m[1];
+              }
+            }
+            const verRe = new RegExp(`^v${bestVersion.replace(/\./g, '\\.')}-${esc}\\.(\\d+)$`);
+            let highest = 0;
+            for (const tag of existingTags) {
+              const m = verRe.exec(tag);
+              if (m) highest = Math.max(highest, Number(m[1]));
+            }
+            return `v${bestVersion}-${flavor}.${highest + 1}`;
+          }
+
+          (async () => {
+            const sourceRepo = process.env.SOURCE_REPO;
+            const sourceToken = process.env.SOURCE_TOKEN;
+            const releaseRepo = process.env.RELEASE_REPO;
+            const releaseToken = process.env.RELEASE_UPLOAD_TOKEN;
+            const runnerRepo = process.env.GITHUB_REPOSITORY;
+            const ghToken = process.env.GH_TOKEN;
+            const force = process.env.INPUT_FORCE === 'true';
+
+            let refInput = '';
+            if (process.env.GITHUB_EVENT_PATH && fs.existsSync(process.env.GITHUB_EVENT_PATH)) {
+              const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+              refInput = (ev && ev.inputs && typeof ev.inputs.ref === 'string') ? ev.inputs.ref.trim() : '';
+            }
+            if (refInput && !/^[0-9a-f]{40}$/.test(refInput)) {
+              throw new Error('Refused ref: runner mode requires a 40-character commit SHA');
+            }
+
+            const commitObj = await ghJson(`https://api.github.com/repos/${sourceRepo}/commits/${refInput || 'main'}`, sourceToken);
+            const sha = commitObj.sha;
+            if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('Invalid resolved SHA');
+
+            // Compute exact same ShippingCodeHash as tools/release_direct.ps1 without cloning.
+            const rootTree = await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${commitObj.commit.tree.sha}`, sourceToken);
+            const findEntry = (tree, name) => (tree.tree || []).find((e) => e.path === name);
+            const toolsEntry = findEntry(rootTree, 'tools');
+            const toolsTree = toolsEntry ? await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${toolsEntry.sha}`, sourceToken) : { tree: [] };
+            const siteEntry = findEntry(rootTree, 'site');
+            const siteTree = siteEntry ? await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${siteEntry.sha}`, sourceToken) : { tree: [] };
+            const siteAssetsEntry = findEntry(siteTree, 'assets');
+            const siteAssetsTree = siteAssetsEntry ? await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${siteAssetsEntry.sha}`, sourceToken) : { tree: [] };
+
+            const oidMap = [
+              ['native', findEntry(rootTree, 'native')?.sha || 'missing'],
+              ['assets', findEntry(rootTree, 'assets')?.sha || 'missing'],
+              ['presets', findEntry(rootTree, 'presets')?.sha || 'missing'],
+              ['tools/installer', findEntry(toolsTree, 'installer')?.sha || 'missing'],
+              ['tools/background-session-guard.ps1', findEntry(toolsTree, 'background-session-guard.ps1')?.sha || 'missing'],
+              ['site/assets/solanum-tomato.png', findEntry(siteAssetsTree, 'solanum-tomato.png')?.sha || 'missing'],
+            ];
+            const canonical = oidMap.map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+            const codeHash = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16);
+
+            // Read VERSION from source repo.
+            const versionEntry = findEntry(rootTree, 'VERSION');
+            if (!versionEntry) throw new Error('VERSION missing from source tree');
+            const versionBlob = await ghJson(`https://api.github.com/repos/${sourceRepo}/git/blobs/${versionEntry.sha}`, sourceToken);
+            const repoVersion = Buffer.from(versionBlob.content, 'base64').toString('utf8').trim();
+
+            // Read recent published releases (newest-first, up to 200) so we never miss the
+            // latest tag for any tier even when the repo has >100 historical tags.
+            const existingTags = [];
+            for (const page of [1, 2]) {
+              const relsRaw = await ghJson(`https://api.github.com/repos/${releaseRepo}/releases?per_page=100&page=${page}`, releaseToken);
+              const list = Array.isArray(relsRaw) ? relsRaw : [];
+              for (const r of list) {
+                if (r && !r.draft && r.tag_name) existingTags.push(String(r.tag_name).trim());
+              }
+              if (list.length < 100) break;
+            }
+
+            const valid = new Set(['stable', 'beta', 'solanum', 'solanum-max', 'alpha', 'dev']);
+            const tiers = [...new Set(process.env.INPUT_TIERS.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
+            for (const t of tiers) {
+              if (!valid.has(t)) throw new Error(`Refused tier: ${t}`);
+            }
+
+            const labels = tiers.map((t) => `${t}=${nextTagForTier(t, repoVersion, existingTags)}`);
+            const labelsStr = labels.join(',');
+            const labelsHash = crypto.createHash('sha256').update(labelsStr, 'utf8').digest('hex').slice(0, 12);
+            const prebuildKey = `prebuild-${codeHash}-${labelsHash}`;
+
+            // Skip if an unexpired prebuild marker artifact already exists for this exact codeHash + labelsHash.
+            if (!force) {
+              const arts = await ghJson(`https://api.github.com/repos/${runnerRepo}/actions/artifacts?name=${encodeURIComponent(prebuildKey)}&per_page=5`, ghToken);
+              const hit = (arts.artifacts || []).find((a) => !a.expired);
+              if (hit) {
+                console.log(`Pre-build already up to date (${prebuildKey}, run ${hit.workflow_run?.id || 'unknown'})`);
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, `needed=false\ncode_hash=${codeHash}\nprebuild_key=${prebuildKey}\n`);
+                return;
+              }
+            }
+
+            console.log(`Pre-build needed: ${prebuildKey} (${tiers.join(', ')})`);
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `needed=true\nsha=${sha}\ncode_hash=${codeHash}\ntiers=${JSON.stringify(tiers)}\nbuild_labels=${labelsStr}\nprebuild_key=${prebuildKey}\n`
+            );
+          })().catch((err) => {
+            console.error(err.message || err);
+            process.exit(1);
+          });
+          NODE
+
+  prebuild:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    name: prebuild (${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: ${{ fromJSON(needs.plan.outputs.tiers) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    env:
+      AUTOMATOES_NO_ELEVATE: '1'
+      QUIET: '1'
+    steps:
+      - name: Mask source repo and validate ref
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          TARGET_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          if (-not $env:SOURCE_REPO -or $env:SOURCE_REPO -notmatch '^[^/\s]+/[^/\s]+$') {
+            Write-Host 'Missing or invalid SOURCE_REPO secret on runner repo'
+            exit 1
+          }
+          $parts = $env:SOURCE_REPO.Split('/', 2)
+          $tokens = @($env:SOURCE_REPO, $parts[1])
+          if ($parts[0] -cne $env:GITHUB_REPOSITORY_OWNER) { $tokens += $parts[0] }
+          foreach ($token in $tokens) {
+            Write-Host "::add-mask::$token"
+            $lower = $token.ToLowerInvariant()
+            if ($lower -cne $token) { Write-Host "::add-mask::$lower" }
+          }
+          if ($env:TARGET_SHA -cnotmatch '^[0-9a-f]{40}\z') {
+            throw 'Refused ref: runner mode requires a 40-character commit SHA'
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Exclude runner work folders from Defender
+        id: rust-key
+        env:
+          TIER: ${{ matrix.tier }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+              $paths = @(
+                $env:GITHUB_WORKSPACE,
+                (Join-Path $env:USERPROFILE '.cargo'),
+                (Join-Path $env:USERPROFILE '.rustup'),
+                $env:RUNNER_TEMP,
+                [IO.Path]::GetTempPath().TrimEnd('\')
+              ) | Where-Object { $_ } | Select-Object -Unique
+              if ($paths.Count -gt 0) {
+                Add-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue
+                'AUTOMATOES_DEFENDER_EXCLUDED=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+              }
+            }
+          } catch { }
+          $now = [DateTime]::UtcNow
+          "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          $cacheTier = if ($env:TIER -in @('stable', 'beta')) { 'free' } elseif ($env:TIER -in @('alpha', 'solanum', 'solanum-max')) { 'paid' } else { 'dev' }
+          "cache_tier=$cacheTier" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Restore the Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\src
+            native\text-reader\models
+            native\target\release
+          key: build-release-v4-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          restore-keys: |
+            build-release-v4-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-${{ steps.rust-key.outputs.week }}-
+            build-release-v4-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.week }}-
+            build-release-v4-${{ runner.os }}-
+
+      - name: Restore encrypted workspace cache
+        id: ws-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ws-cache
+          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
+          restore-keys: |
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-${{ steps.rust-key.outputs.week }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-
+
+      - name: Unpack encrypted workspace cache and sync mtimes
+        env:
+          AUTOMATOES_WS_CACHE_SECRET: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ }
+          if (-not $iscc) {
+            choco install innosetup --version=6.7.0 --no-progress -y *> "$env:RUNNER_TEMP\inno.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          try {
+            . .\tools\rust_build.ps1
+            . .\tools\test_seal.ps1
+            $native = Join-Path $env:GITHUB_WORKSPACE 'native'
+            $relDir = Join-Path $native 'target\release'
+            $tempSealer = Join-Path $env:RUNNER_TEMP 'AutomatoesBundleSeal.exe'
+            $wsDir = Join-Path $env:RUNNER_TEMP 'ws-cache'
+            $encFile = Join-Path $wsDir 'ws-cache.enc'
+            $restored = $false
+            if (Test-Path -LiteralPath $encFile -PathType Leaf) {
+              $tarFile = Join-Path $env:RUNNER_TEMP 'ws-cache.tar'
+              $mtimesFile = Join-Path $relDir 'ws-mtimes.json'
+              $packedSealer = Join-Path $relDir 'ws-sealer.exe'
+              New-Item -ItemType Directory -Path $relDir -Force | Out-Null
+              try {
+                Unprotect-WorkspaceCache -InFile $encFile -OutFile $tarFile -Secret $env:AUTOMATOES_WS_CACHE_SECRET
+                & tar.exe -xf $tarFile -C $relDir *> $null
+                if ($LASTEXITCODE -eq 0) {
+                  if (Test-Path -LiteralPath $packedSealer -PathType Leaf) {
+                    Move-Item -LiteralPath $packedSealer -Destination $tempSealer -Force
+                  }
+                  if (-not (Test-Path -LiteralPath $tempSealer -PathType Leaf)) {
+                    $null = Invoke-RustBundleSealBuild -Native $native *> "$env:RUNNER_TEMP\bundle-seal.log"
+                    $builtSealer = Join-Path $relDir 'AutomatoesBundleSeal.exe'
+                    if (Test-Path -LiteralPath $builtSealer -PathType Leaf) {
+                      Copy-Item -LiteralPath $builtSealer -Destination $tempSealer -Force
+                    }
+                  }
+                  if ((Test-Path -LiteralPath $tempSealer -PathType Leaf) -and (Test-Path -LiteralPath $mtimesFile -PathType Leaf)) {
+                    & $tempSealer sync-mtimes --repo-root $env:GITHUB_WORKSPACE --manifest $mtimesFile *> $null
+                    if ($LASTEXITCODE -eq 0) { $restored = $true; Write-Host 'workspace cache: restored' }
+                  }
+                }
+              } finally {
+                foreach ($tmp in @($tarFile, $mtimesFile, $packedSealer)) {
+                  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                }
+              }
+            }
+            if (-not (Test-Path -LiteralPath $tempSealer -PathType Leaf)) {
+              $null = Invoke-RustBundleSealBuild -Native $native *> "$env:RUNNER_TEMP\bundle-seal.log"
+              $builtSealer = Join-Path $relDir 'AutomatoesBundleSeal.exe'
+              if (Test-Path -LiteralPath $builtSealer -PathType Leaf) {
+                Copy-Item -LiteralPath $builtSealer -Destination $tempSealer -Force
+              }
+            }
+            if (Test-Path -LiteralPath $tempSealer -PathType Leaf) {
+              [IO.File]::AppendAllText($env:GITHUB_ENV, "AUTOMATOES_BUNDLE_SEAL_EXE=$tempSealer`n", [Text.UTF8Encoding]::new($false))
+              'AUTOMATOES_PRESERVE_WS_CACHE=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+              if (-not $restored) { Write-Host 'workspace cache: cold' }
+            }
+          } catch {
+            Write-Host 'workspace cache restore skipped; continuing with cold workspace build'
+          }
+          exit 0
+
+      - name: Pre-build tier
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIER: ${{ matrix.tier }}
+          BUILD_LABELS: ${{ needs.plan.outputs.build_labels }}
+          CODE_HASH: ${{ needs.plan.outputs.code_hash }}
+          TARGET_SHA: ${{ needs.plan.outputs.sha }}
+          AUTOMATOES_ENVELOPE_PUBLIC_KEY: ${{ vars.AUTOMATOES_ENVELOPE_PUBLIC_KEY }}
+          AUTOMATOES_WS_CACHE_SECRET: ${{ secrets.SOURCE_TOKEN }}
+          LOG_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\tools\release_direct.ps1
+          . .\tools\test_seal.ps1
+          . .\tools\build_record.ps1
+          . .\tools\setup_name.ps1
+          $labelMap = Parse-TierKeyValueMap -Raw $env:BUILD_LABELS -DefaultTier $env:TIER
+          $tag = [string]$labelMap[$env:TIER.ToLowerInvariant()]
+          if (-not $tag) { throw "No build label resolved for $($env:TIER)." }
+          $isPaid = $env:TIER -in @('solanum', 'solanum-max')
+          $buildArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\build-local-exe.ps1', '-Tier', $env:TIER, '-BuildLabel', $tag)
+          if ($isPaid) { $buildArgs += '-SkipInstaller' }
+          $log = "$env:RUNNER_TEMP\build.log"
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $ErrorActionPreference = 'Continue'
+          & powershell @buildArgs *> $log
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($code -ne 0) {
+            Write-Host ("  {0,-11} FAIL {1,7:N0}s" -f $env:TIER, $clock.Elapsed.TotalSeconds)
+            exit 1
+          }
+
+          $appDir = Join-Path $env:GITHUB_WORKSPACE 'dist\Automatoes'
+          $manifestPath = Join-Path $appDir 'manifest.txt'
+          if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'manifest.txt missing after pre-build' }
+          $setupName = Get-SetupFileName -Tier $env:TIER -Label $tag
+          $setupPath = Join-Path $env:GITHUB_WORKSPACE "dist\$setupName"
+          $recordPath = Join-Path $env:GITHUB_WORKSPACE 'dist\build-record.json'
+          if ($isPaid) {
+            # Paid tiers defer ISCC until finalize-pack embeds locally signed manifest.sig;
+            # write a pre-build record proving clean commit + smoke test + manifest hash.
+            $rec = [ordered]@{
+              tier            = $env:TIER
+              label           = $tag
+              commit          = $env:TARGET_SHA
+              shippingChanges = @()
+              smokeTest       = $true
+              sourceVisible   = $false
+              setup           = $setupName
+              setupSha256     = ''
+              manifestSha256  = Get-FileSha256 -Path $manifestPath
+              builtAt         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+            }
+            ConvertTo-Json -InputObject $rec -Depth 3 | Set-Content -LiteralPath $recordPath -Encoding utf8
+          }
+          $changesPath = Join-Path $appDir 'CHANGES.md'
+          $changesSha = if (Test-Path -LiteralPath $changesPath -PathType Leaf) { Get-FileSha256 -Path $changesPath } else { '' }
+          $setupSha = if (Test-Path -LiteralPath $setupPath -PathType Leaf) { Get-FileSha256 -Path $setupPath } else { '' }
+
+          # Extract helper public key hex for paid manifest.sig verification during finalize-pack.
+          $keySrcPath = Join-Path $env:GITHUB_WORKSPACE 'native\session-helper\build_tables.rs'
+          if (-not (Test-Path -LiteralPath $keySrcPath -PathType Leaf)) {
+            $keySrcPath = Join-Path $env:GITHUB_WORKSPACE 'native\session-helper\build.rs'
+          }
+          $keyRaw = Get-Content -LiteralPath $keySrcPath -Raw
+          $keyMatch = [regex]::Match($keyRaw, 'const\s+RAW_RELEASE_KEY:\s*\[u8;\s*32\]\s*=\s*\[([^\]]+)\]')
+          $helperPubHex = ''
+          if ($keyMatch.Success) {
+            $helperPubHex = (-join ([regex]::Matches($keyMatch.Groups[1].Value, '0x([0-9a-fA-F]{2})') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() }))
+          }
+
+          $info = [ordered]@{
+            codeHash       = $env:CODE_HASH
+            commit         = $env:TARGET_SHA
+            tier           = $env:TIER
+            tag            = $tag
+            setup          = $setupName
+            setupSha256    = $setupSha
+            manifestSha256 = Get-FileSha256 -Path $manifestPath
+            changesSha256  = $changesSha
+            helperPubHex   = $helperPubHex
+          }
+
+          $bundleDir = Join-Path $env:RUNNER_TEMP 'prebuild-bundle'
+          if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item -LiteralPath $appDir -Destination (Join-Path $bundleDir 'Automatoes') -Recurse -Force
+          if (Test-Path -LiteralPath $setupPath -PathType Leaf) {
+            Copy-Item -LiteralPath $setupPath -Destination (Join-Path $bundleDir $setupName) -Force
+          }
+          Copy-Item -LiteralPath $recordPath -Destination (Join-Path $bundleDir 'build-record.json') -Force
+          Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $bundleDir 'manifest.txt') -Force
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'tools\installer') -Destination (Join-Path $bundleDir 'installer') -Recurse -Force
+          $iconFile = if ($isPaid) { 'solanum-gold.ico' } elseif ($env:TIER -eq 'alpha') { 'solanum-christmas.ico' } elseif ($env:TIER -eq 'beta') { 'app-christmas.ico' } else { 'app.ico' }
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "assets\$iconFile") -Destination (Join-Path $bundleDir $iconFile) -Force
+          ConvertTo-Json -InputObject $info -Depth 3 | Set-Content -LiteralPath (Join-Path $bundleDir 'prebuild-info.json') -Encoding utf8
+
+          # Encrypt staged pre-build bundle with SOURCE_TOKEN so finalize jobs on the runner can unpack it.
+          $bundleTar = Join-Path $env:RUNNER_TEMP "prebuild-$($env:TIER).tar.zst"
+          $bundleOutDir = Join-Path $env:RUNNER_TEMP 'prebuild-artifact'
+          New-Item -ItemType Directory -Force -Path $bundleOutDir | Out-Null
+          & tar.exe --zstd -cf $bundleTar -C $bundleDir . *> $null
+          if ($LASTEXITCODE -ne 0) { throw "tar failed packing prebuild bundle ($LASTEXITCODE)" }
+          Protect-WorkspaceCache -InFile $bundleTar -OutFile (Join-Path $bundleOutDir "prebuild-$($env:TIER).enc") -Secret $env:AUTOMATOES_WS_CACHE_SECRET
+
+          # Seal tiny ~2.5 KB metadata for Tim's PC (manifest.txt + build-record.json + prebuild-info.json).
+          $metaStage = Join-Path $env:RUNNER_TEMP 'prebuild-meta-stage'
+          $metaOutDir = Join-Path $env:RUNNER_TEMP 'prebuild-meta-artifact'
+          New-Item -ItemType Directory -Force -Path $metaStage, $metaOutDir | Out-Null
+          Copy-Item -LiteralPath $manifestPath -Destination $metaStage -Force
+          Copy-Item -LiteralPath $recordPath -Destination $metaStage -Force
+          Copy-Item -LiteralPath (Join-Path $bundleDir 'prebuild-info.json') -Destination $metaStage -Force
+          $metaZip = Join-Path $env:RUNNER_TEMP 'prebuild-meta.zip'
+          Compress-Archive -Path "$metaStage\*" -DestinationPath $metaZip -CompressionLevel Optimal -Force
+          Protect-TestFile -InFile $metaZip -OutFile (Join-Path $metaOutDir "prebuild-meta-$($env:TIER).sealed") -PublicKeyXml $env:LOG_PUBLIC_KEY
+
+          Remove-Item -LiteralPath $bundleDir, $bundleTar, $metaStage, $metaZip -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ("  {0,-11} PASS {1,7:N0}s" -f $env:TIER, $clock.Elapsed.TotalSeconds)
+
+      - name: Upload encrypted pre-build bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-${{ matrix.tier }}
+          path: ${{ runner.temp }}/prebuild-artifact/
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload sealed pre-build metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-meta-${{ matrix.tier }}
+          path: ${{ runner.temp }}/prebuild-meta-artifact/
+          retention-days: 3
+          compression-level: 0
+
+      - name: Prepare encrypted workspace cache
+        id: ws-pack
+        if: steps.build.outcome == 'success' && steps.ws-cache.outputs.cache-hit != 'true'
+        env:
+          AUTOMATOES_WS_CACHE_SECRET: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sealer = "$env:AUTOMATOES_BUNDLE_SEAL_EXE"
+          if (-not $sealer -or -not (Test-Path -LiteralPath $sealer -PathType Leaf)) { exit 0 }
+          try {
+            . .\tools\rust_build.ps1
+            . .\tools\test_seal.ps1
+            $native = Join-Path $env:GITHUB_WORKSPACE 'native'
+            Clear-ShippingRustSensitiveArtifacts -Native $native
+            $relDir = Join-Path $native 'target\release'
+            $libCrates = @('automatoes','engine','window','session-helper','session_helper','session-shell','session_shell','session-client','session_client','screen-check','screen_check','text-reader','text_reader','software-raster','software_raster','sandbox')
+            $dirPattern = '^(' + (($libCrates | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(-|$)'
+            $filePattern = '^(lib)?(' + (($libCrates | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')[-.]'
+            $relPaths = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($metaDirName in @('build', '.fingerprint')) {
+              $metaDir = Join-Path $relDir $metaDirName
+              if (-not (Test-Path -LiteralPath $metaDir -PathType Container)) { continue }
+              foreach ($entry in @(Get-ChildItem -LiteralPath $metaDir -Directory -ErrorAction SilentlyContinue)) {
+                if ($entry.Name -imatch $dirPattern) { $relPaths.Add("$metaDirName/$($entry.Name)") }
+              }
+            }
+            $depsDir = Join-Path $relDir 'deps'
+            if (Test-Path -LiteralPath $depsDir -PathType Container) {
+              foreach ($file in @(Get-ChildItem -LiteralPath $depsDir -File -ErrorAction SilentlyContinue)) {
+                if ($file.Name -imatch $filePattern -and $file.Extension -notin @('.exe', '.pdb')) { $relPaths.Add("deps/$($file.Name)") }
+              }
+            }
+            if ($relPaths.Count -eq 0) { exit 0 }
+            $wsDir = Join-Path $env:RUNNER_TEMP 'ws-cache'
+            if (Test-Path -LiteralPath $wsDir) { Remove-Item -LiteralPath $wsDir -Recurse -Force -ErrorAction SilentlyContinue }
+            New-Item -ItemType Directory -Path $wsDir -Force | Out-Null
+            $listFile = Join-Path $env:RUNNER_TEMP 'ws-files.txt'
+            $tarFile = Join-Path $env:RUNNER_TEMP 'ws-cache.tar'
+            $encFile = Join-Path $wsDir 'ws-cache.enc'
+            $mtimesFile = Join-Path $relDir 'ws-mtimes.json'
+            $packedSealer = Join-Path $relDir 'ws-sealer.exe'
+            try {
+              & $sealer save-mtimes --repo-root $env:GITHUB_WORKSPACE --manifest $mtimesFile *> $null
+              if ($LASTEXITCODE -ne 0) { exit 0 }
+              Copy-Item -LiteralPath $sealer -Destination $packedSealer -Force
+              $relPaths.Add('ws-mtimes.json')
+              $relPaths.Add('ws-sealer.exe')
+              [IO.File]::WriteAllLines($listFile, $relPaths, [Text.UTF8Encoding]::new($false))
+              & tar.exe --zstd -cf $tarFile -C $relDir -T $listFile *> $null
+              if ($LASTEXITCODE -ne 0) { exit 0 }
+              Protect-WorkspaceCache -InFile $tarFile -OutFile $encFile -Secret $env:AUTOMATOES_WS_CACHE_SECRET
+              'save=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            } finally {
+              foreach ($tmp in @($listFile, $tarFile, $mtimesFile, $packedSealer)) {
+                if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+              }
+            }
+          } catch { }
+          exit 0
+
+      - name: Save encrypted workspace cache
+        if: steps.ws-pack.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ws-cache
+          key: ${{ steps.ws-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded workspace caches
+        if: steps.ws-pack.outputs.save == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-
+          KEEP_KEY: ${{ steps.ws-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+              foreach ($old in $entries) {
+                & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+              }
+            }
+          } catch { }
+          exit 0
+
+  index:
+    needs: [plan, prebuild]
+    if: needs.plan.outputs.needed == 'true' && needs.prebuild.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write opaque pre-build index markers
+        shell: bash
+        env:
+          CODE_HASH: ${{ needs.plan.outputs.code_hash }}
+          PREBUILD_KEY: ${{ needs.plan.outputs.prebuild_key }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/idx" "$RUNNER_TEMP/key"
+          printf '%s\n' "$CODE_HASH" > "$RUNNER_TEMP/idx/marker.txt"
+          printf '%s\n' "$PREBUILD_KEY" > "$RUNNER_TEMP/key/marker.txt"
+
+      - name: Upload code-hash lookup marker
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuild-idx-${{ needs.plan.outputs.code_hash }}
+          path: ${{ runner.temp }}/idx/marker.txt
+          retention-days: 3
+
+      - name: Upload deduplication marker
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.plan.outputs.prebuild_key }}
+          path: ${{ runner.temp }}/key/marker.txt
+          retention-days: 3

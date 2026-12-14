@@ -57,6 +57,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 # A newer PR push replaces the PR's running check. A push to main never cancels the running full
 # run: the newest main push waits in the queue (GitHub keeps one pending run per group) and runs
@@ -318,7 +319,9 @@ jobs:
         run: |
           $now = [DateTime]::UtcNow
           $week = "$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))"
-          $bucket = "$($now.ToString('yyyyMMdd'))-$([int][Math]::Floor($now.Hour / 4))"
+          # Daily bucket (instead of 4-hour rotation) keeps total repo caches well under GitHub's
+          # 10 GB cap so build.yml release/workspace caches are never evicted by sccache churn.
+          $bucket = $now.ToString('yyyyMMdd')
           $family = if ($env:SUITE -like 'rust-slow*') {
             'rust-slow'
           } elseif ($env:SUITE -like 'rust-lint*') {
@@ -373,13 +376,13 @@ jobs:
             $sccacheDir = Join-Path $env:RUNNER_TEMP 'sccache'
             New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
             $env:SCCACHE_DIR = $sccacheDir
-            $env:SCCACHE_CACHE_SIZE = '600M'
+            $env:SCCACHE_CACHE_SIZE = '350M'
             # Start the sccache server outside test_job.psm1's job object so it persists across
             # cargo invocations and reports real hit-rate stats at the end of the job.
             sccache --start-server *> $null
             "RUSTC_WRAPPER=sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
             "SCCACHE_DIR=$sccacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-            "SCCACHE_CACHE_SIZE=600M" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+            "SCCACHE_CACHE_SIZE=350M" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
             if ($env:SUITE -ne 'rust-lint-shipped') {
               "AUTOMATOES_DETERMINISTIC_TEST_BUILD=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
             }
@@ -494,6 +497,25 @@ jobs:
         with:
           path: ${{ runner.temp }}\sccache
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded sccache entries
+        if: always() && startsWith(matrix.suite, 'rust') && matrix.suite != 'rust-lint' && steps.sccache-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: rust-sccache-v2-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-
+          KEEP_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+              foreach ($old in $entries) {
+                & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+              }
+            }
+          } catch { }
+          exit 0
 
       - name: Seal the test reports
         if: always() && env.QUIET == '1'

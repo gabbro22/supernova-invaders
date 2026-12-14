@@ -41,9 +41,26 @@ on:
         description: 'Compile-time license enforcement mode: off, shadow, or enforced (default: off)'
         required: false
         default: 'off'
+      release_ids:
+        description: 'Optional draft release ID(s) on RELEASE_REPO (e.g. 12345 or solanum=12345,solanum-max=12346) for direct runner upload'
+        required: false
+        default: ''
+      prebuild_run_id:
+        description: 'Optional numeric prebuild.yml run ID on this runner repo to finalize without compiling'
+        required: false
+        default: ''
+      repack_mode:
+        description: 'Finalize repack mode: none (Linux fast upload), manifest-sig (paid), or changes (updated CHANGES.md)'
+        required: false
+        default: 'none'
+      single_asset:
+        description: 'Set true to upload only Setup EXE without duplicate Automatoes.exe (requires share worker alias)'
+        required: false
+        default: 'false'
 
 permissions:
   contents: read
+  actions: write
 
 # A build that started finishes; the newest push waits for it instead of cancelling it.
 concurrency:
@@ -59,29 +76,365 @@ jobs:
     timeout-minutes: 5
     outputs:
       tiers: ${{ steps.plan.outputs.tiers }}
+      mode: ${{ steps.plan.outputs.mode }}
     steps:
       - name: Plan
         id: plan
-        shell: pwsh
+        shell: bash
         env:
           QUIET: ${{ vars.TEST_SOURCE_REPO != '' && '1' || '' }}
           TIERS: ${{ github.event_name == 'push' && 'dev' || inputs.tiers }}
+          PREBUILD_RUN_ID: ${{ inputs.prebuild_run_id }}
+          REPACK_MODE: ${{ inputs.repack_mode || 'none' }}
         run: |
-          if ($env:QUIET) {
-            $ref = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
-            if ($ref -cnotmatch '^[0-9a-f]{40}\z') {
-              throw 'Refused ref: runner mode requires a 40-character commit SHA'
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          const quiet = process.env.QUIET === '1';
+          if (quiet) {
+            const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+            const ref = String(ev?.inputs?.ref || '');
+            if (!/^[0-9a-f]{40}$/.test(ref)) {
+              throw new Error('Refused ref: runner mode requires a 40-character commit SHA');
             }
           }
-          $tiers = @("$env:TIERS" -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
-          if (-not $tiers.Count) { $tiers = @('stable', 'beta', 'alpha', 'dev') }
-          $bad = @($tiers | Where-Object { $_ -notin @('stable', 'beta', 'solanum', 'solanum-max', 'alpha', 'dev') })
-          if ($bad.Count) { Write-Host "Refused tiers: $($bad -join ' ')"; exit 1 }
-          Write-Host "Tiers: $($tiers -join ', ')"
-          "tiers=$(ConvertTo-Json -InputObject @($tiers) -Compress)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          const prebuildRunId = String(process.env.PREBUILD_RUN_ID || '').trim();
+          if (prebuildRunId && !/^\d+$/.test(prebuildRunId)) {
+            throw new Error('Refused prebuild_run_id: digits only');
+          }
+          const repackMode = String(process.env.REPACK_MODE || 'none').trim().toLowerCase();
+          if (!['none', 'manifest-sig', 'changes'].includes(repackMode)) {
+            throw new Error(`Refused repack_mode: ${repackMode}`);
+          }
+          const valid = new Set(['stable', 'beta', 'solanum', 'solanum-max', 'alpha', 'dev']);
+          let tiers = [...new Set(String(process.env.TIERS || '').split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
+          if (tiers.length === 0) tiers = ['stable', 'beta', 'alpha', 'dev'];
+          const bad = tiers.filter((t) => !valid.has(t));
+          if (bad.length > 0) {
+            console.error(`Refused tiers: ${bad.join(' ')}`);
+            process.exit(1);
+          }
+          let mode = 'build';
+          if (quiet && prebuildRunId) {
+            mode = repackMode === 'none' ? 'finalize-fast' : 'finalize-pack';
+          }
+          console.log(`Tiers: ${tiers.join(', ')} (mode: ${mode})`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `tiers=${JSON.stringify(tiers)}\nmode=${mode}\n`);
+          NODE
+
+  finalize-fast:
+    needs: plan
+    if: needs.plan.outputs.mode == 'finalize-fast' && vars.TEST_SOURCE_REPO != ''
+    name: finalize (${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: ${{ fromJSON(needs.plan.outputs.tiers) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Upload pre-built installer directly to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          RELEASE_UPLOAD_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'kimberlite22/automatoes-release' }}
+          TIER: ${{ matrix.tier }}
+          PREBUILD_RUN_ID: ${{ inputs.prebuild_run_id }}
+          RELEASE_IDS: ${{ inputs.release_ids }}
+          SINGLE_ASSET: ${{ inputs.single_asset || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_UPLOAD_TOKEN" ]; then
+            echo "Missing RELEASE_UPLOAD_TOKEN secret"
+            exit 1
+          fi
+          work="$RUNNER_TEMP/finalize-$TIER"
+          mkdir -p "$work/dl" "$work/out"
+          gh run download "$PREBUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "prebuild-$TIER" --dir "$work/dl"
+          enc="$(find "$work/dl" -name "prebuild-$TIER.enc" | head -n 1)"
+          if [ -z "$enc" ]; then
+            echo "prebuild-$TIER.enc not found in run $PREBUILD_RUN_ID"
+            exit 1
+          fi
+          node - "$enc" "$work/bundle.tar.zst" <<'NODE'
+          const fs = require('fs');
+          const crypto = require('crypto');
+          const [inPath, outPath] = process.argv.slice(2);
+          const secret = String(process.env.SOURCE_TOKEN || '').trim();
+          const encKey = crypto.createHash('sha256').update(`automatoes-ws-cache-v2:enc:${secret}`, 'utf8').digest();
+          const macKey = crypto.createHash('sha256').update(`automatoes-ws-cache-v2:mac:${secret}`, 'utf8').digest();
+          const data = fs.readFileSync(inPath);
+          if (data.length < 8 + 16 + 16 + 32 || data.subarray(0, 8).toString('ascii') !== 'ATMWSC02') {
+            throw new Error('Invalid encrypted prebuild header');
+          }
+          const payload = data.subarray(0, data.length - 32);
+          const storedTag = data.subarray(data.length - 32);
+          const computedTag = crypto.createHmac('sha256', macKey).update(payload).digest();
+          if (!crypto.timingSafeEqual(computedTag, storedTag)) {
+            throw new Error('Encrypted prebuild HMAC mismatch');
+          }
+          const iv = payload.subarray(8, 24);
+          const cipher = payload.subarray(24);
+          const decipher = crypto.createDecipheriv('aes-256-cbc', encKey, iv);
+          const plain = Buffer.concat([decipher.update(cipher), decipher.final()]);
+          fs.writeFileSync(outPath, plain);
+          NODE
+          tar --zstd -xf "$work/bundle.tar.zst" -C "$work/out"
+          node - "$work/out" <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const outDir = process.argv[2];
+          const tier = process.env.TIER.toLowerCase();
+          const rawIds = String(process.env.RELEASE_IDS || '').trim();
+          let releaseId = '';
+          if (rawIds.includes('=')) {
+            for (const entry of rawIds.split(/[,\s]+/).filter(Boolean)) {
+              const [k, v] = entry.split('=');
+              if (k && k.toLowerCase() === tier) releaseId = (v || '').trim();
+            }
+          } else {
+            releaseId = rawIds;
+          }
+          if (!/^\d+$/.test(releaseId)) throw new Error(`Missing numeric draft release id for ${tier}`);
+          const repo = process.env.RELEASE_REPO;
+          const token = process.env.RELEASE_UPLOAD_TOKEN.trim();
+          const singleAsset = process.env.SINGLE_ASSET === 'true';
+          const record = JSON.parse(fs.readFileSync(path.join(outDir, 'build-record.json'), 'utf8'));
+          const setupName = String(record.setup || '').trim();
+          const setupPath = path.join(outDir, setupName);
+          const manifestPath = path.join(outDir, 'manifest.txt');
+          const recordPath = path.join(outDir, 'build-record.json');
+          if (!fs.existsSync(setupPath)) throw new Error(`Pre-built installer missing: ${setupName}`);
+
+          async function listAssets() {
+            const r = await fetch(`https://api.github.com/repos/${repo}/releases/${releaseId}/assets?per_page=100`, {
+              headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'Automatoes-Build/1.0' },
+            });
+            return r.ok ? r.json() : [];
+          }
+          async function uploadOne(filePath, assetName, existing) {
+            for (const old of existing.filter((a) => a.name === assetName)) {
+              await fetch(`https://api.github.com/repos/${repo}/releases/assets/${old.id}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'Automatoes-Build/1.0' },
+              });
+            }
+            const buf = fs.readFileSync(filePath);
+            const r = await fetch(`https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets?name=${encodeURIComponent(assetName)}`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'Content-Type': 'application/octet-stream',
+                'User-Agent': 'Automatoes-Build/1.0',
+              },
+              body: buf,
+            });
+            if (!r.ok) throw new Error(`Upload ${assetName} failed: HTTP ${r.status}`);
+          }
+          (async () => {
+            const existing = await listAssets();
+            const binUploads = [uploadOne(setupPath, setupName, existing)];
+            if (!singleAsset) binUploads.push(uploadOne(setupPath, 'Automatoes.exe', existing));
+            await Promise.all(binUploads);
+            await Promise.all([
+              uploadOne(manifestPath, 'manifest.txt', existing),
+              uploadOne(recordPath, 'build-record.json', existing),
+            ]);
+            console.log(`  ${tier} FINALIZED directly to draft release ${releaseId}`);
+          })().catch((err) => { console.error(err.message || err); process.exit(1); });
+          NODE
+
+  finalize-pack:
+    needs: plan
+    if: needs.plan.outputs.mode == 'finalize-pack' && vars.TEST_SOURCE_REPO != ''
+    name: finalize (${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: ${{ fromJSON(needs.plan.outputs.tiers) }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Repack pre-built folder with signed manifest or updated notes and upload to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          RELEASE_UPLOAD_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'kimberlite22/automatoes-release' }}
+          TIER: ${{ matrix.tier }}
+          PREBUILD_RUN_ID: ${{ inputs.prebuild_run_id }}
+          RELEASE_IDS: ${{ inputs.release_ids }}
+          REPACK_MODE: ${{ inputs.repack_mode || 'manifest-sig' }}
+          SINGLE_ASSET: ${{ inputs.single_asset || 'false' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:RELEASE_UPLOAD_TOKEN) { throw 'Missing RELEASE_UPLOAD_TOKEN secret' }
+          $tier = $env:TIER.ToLowerInvariant()
+          $releaseId = ''
+          if ($env:RELEASE_IDS.Contains('=')) {
+            foreach ($entry in @($env:RELEASE_IDS -split '[,\s]+' | Where-Object { $_ })) {
+              if ($entry -match '^([a-z0-9-]+)=(\d+)$' -and $Matches[1].ToLowerInvariant() -eq $tier) { $releaseId = $Matches[2] }
+            }
+          } else { $releaseId = $env:RELEASE_IDS.Trim() }
+          if ($releaseId -notmatch '^\d+$') { throw "Missing numeric draft release id for $tier" }
+
+          $work = Join-Path $env:RUNNER_TEMP "finpack-$tier"
+          $dlDir = Join-Path $work 'dl'
+          $outDir = Join-Path $work 'out'
+          New-Item -ItemType Directory -Force -Path $dlDir, $outDir | Out-Null
+
+          & gh run download $env:PREBUILD_RUN_ID --repo $env:GITHUB_REPOSITORY --name "prebuild-$tier" --dir $dlDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download prebuild-$tier from run $($env:PREBUILD_RUN_ID)" }
+          $enc = Get-ChildItem -LiteralPath $dlDir -Recurse -Filter "prebuild-$tier.enc" | Select-Object -First 1
+          if (-not $enc) { throw "prebuild-$tier.enc not found" }
+
+          $tarPath = Join-Path $work 'bundle.tar.zst'
+          @'
+          const fs = require('fs'), crypto = require('crypto');
+          const [inPath, outPath] = process.argv.slice(2);
+          const secret = String(process.env.SOURCE_TOKEN || '').trim();
+          const encKey = crypto.createHash('sha256').update(`automatoes-ws-cache-v2:enc:${secret}`, 'utf8').digest();
+          const macKey = crypto.createHash('sha256').update(`automatoes-ws-cache-v2:mac:${secret}`, 'utf8').digest();
+          const data = fs.readFileSync(inPath);
+          if (data.length < 72 || data.subarray(0, 8).toString('ascii') !== 'ATMWSC02') throw new Error('Invalid prebuild header');
+          const payload = data.subarray(0, data.length - 32);
+          const storedTag = data.subarray(data.length - 32);
+          const computedTag = crypto.createHmac('sha256', macKey).update(payload).digest();
+          if (!crypto.timingSafeEqual(computedTag, storedTag)) throw new Error('Prebuild HMAC mismatch');
+          const decipher = crypto.createDecipheriv('aes-256-cbc', encKey, payload.subarray(8, 24));
+          fs.writeFileSync(outPath, Buffer.concat([decipher.update(payload.subarray(24)), decipher.final()]));
+          '@ | node - $enc.FullName $tarPath
+          if ($LASTEXITCODE -ne 0) { throw 'Decrypting prebuild bundle failed' }
+          & tar.exe -xf $tarPath -C $outDir *> $null
+          if ($LASTEXITCODE -ne 0) { throw "Extracting prebuild bundle failed ($LASTEXITCODE)" }
+
+          $info = Get-Content -LiteralPath (Join-Path $outDir 'prebuild-info.json') -Raw | ConvertFrom-Json
+          $recordPath = Join-Path $outDir 'build-record.json'
+          $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+          $appDir = Join-Path $outDir 'Automatoes'
+          $manifestPath = Join-Path $appDir 'manifest.txt'
+          $repo = $env:RELEASE_REPO
+          $relToken = $env:RELEASE_UPLOAD_TOKEN.Trim()
+
+          function Invoke-RelApi([string]$Method, [string]$Path, [string]$OutFile = '') {
+            $headers = @{ Authorization = "Bearer $relToken"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'Automatoes-Build/1.0' }
+            if ($OutFile) {
+              $headers['Accept'] = 'application/octet-stream'
+              Invoke-WebRequest -Uri "https://api.github.com/repos/$repo/$Path" -Method $Method -Headers $headers -OutFile $OutFile -UseBasicParsing
+              return $null
+            }
+            return Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/$Path" -Method $Method -Headers $headers -UseBasicParsing
+          }
+          function Wait-DraftAsset([string]$AssetName, [string]$DestPath, [int]$TimeoutSec = 90) {
+            $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $assets = @(Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100")
+              $hit = @($assets | Where-Object { "$($_.name)" -ceq $AssetName }) | Select-Object -First 1
+              if ($hit) {
+                Invoke-RelApi 'Get' "releases/assets/$($hit.id)" $DestPath | Out-Null
+                return $true
+              }
+              Start-Sleep -Seconds 1
+            }
+            return $false
+          }
+          function Upload-RelAsset([string]$FilePath, [string]$AssetName) {
+            $assets = @(Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100")
+            foreach ($old in @($assets | Where-Object { "$($_.name)" -ceq $AssetName })) {
+              try { Invoke-RelApi 'Delete' "releases/assets/$($old.id)" | Out-Null } catch { }
+            }
+            Add-Type -AssemblyName System.Net.Http
+            $client = New-Object System.Net.Http.HttpClient
+            $client.Timeout = [TimeSpan]::FromMinutes(10)
+            try {
+              $client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $relToken)
+              $client.DefaultRequestHeaders.UserAgent.ParseAdd('Automatoes-Build/1.0')
+              $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
+              $fs = [IO.File]::OpenRead($FilePath)
+              try {
+                $content = New-Object System.Net.Http.StreamContent($fs)
+                $content.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue('application/octet-stream')
+                $resp = $client.PostAsync("https://uploads.github.com/repos/$repo/releases/$releaseId/assets?name=$([uri]::EscapeDataString($AssetName))", $content).GetAwaiter().GetResult()
+                if (-not $resp.IsSuccessStatusCode) { throw "Upload $AssetName failed: HTTP $([int]$resp.StatusCode)" }
+              } finally { $fs.Dispose() }
+            } finally { $client.Dispose() }
+          }
+
+          if ($env:REPACK_MODE -eq 'changes' -and $tier -in @('beta', 'alpha')) {
+            $newChanges = Join-Path $appDir 'CHANGES.md'
+            if (-not (Wait-DraftAsset 'CHANGES.md' $newChanges 60)) { throw 'Timed out waiting for CHANGES.md on draft release' }
+            # Regenerate manifest.txt matching tools\install_manifest.ps1 format.
+            $releaseVer = "$($info.tag)".Trim().TrimStart('v', 'V').ToLowerInvariant()
+            $verLine = "# version=$releaseVer"
+            $mLines = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($f in @(Get-ChildItem -LiteralPath $appDir -Recurse -File -Force)) {
+              $rel = $f.FullName.Substring($appDir.Length + 1).Replace('\', '/')
+              if ($rel -eq 'manifest.txt' -or $rel -eq 'manifest.sig') { continue }
+              $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $mLines.Add("$h $rel")
+            }
+            $sortedLines = @($mLines | Sort-Object { ($_ -split ' ', 2)[1] })
+            [IO.File]::WriteAllLines($manifestPath, [string[]](@($verLine) + $sortedLines), [Text.UTF8Encoding]::new($false))
+            Upload-RelAsset $manifestPath 'manifest.txt'
+          }
+
+          $isPaid = $tier -in @('solanum', 'solanum-max')
+          if ($isPaid) {
+            $sigPath = Join-Path $appDir 'manifest.sig'
+            if (-not (Wait-DraftAsset 'manifest.sig' $sigPath 90)) { throw 'Timed out waiting for manifest.sig on draft release' }
+            if ($info.helperPubHex) {
+              @'
+              const fs = require('fs'), crypto = require('crypto');
+              const [mPath, sPath, pubHex] = process.argv.slice(2);
+              const pub = Buffer.from(pubHex, 'hex');
+              const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pub]), format: 'der', type: 'spki' });
+              const msg = Buffer.concat([Buffer.from('automatoes-manifest\n'), fs.readFileSync(mPath)]);
+              if (!crypto.verify(null, msg, key, fs.readFileSync(sPath))) throw new Error('Invalid manifest.sig');
+              '@ | node - $manifestPath $sigPath $info.helperPubHex
+              if ($LASTEXITCODE -ne 0) { throw 'manifest.sig failed Ed25519 verification against helper public key' }
+            }
+          }
+
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --version=6.7.0 --no-progress -y *> "$env:RUNNER_TEMP\inno.log"
+            $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          $setupName = [string]$info.setup
+          $setupBase = [IO.Path]::GetFileNameWithoutExtension($setupName)
+          $appVer = if ($info.tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { '1.0.0' }
+          $iconFile = if ($isPaid) { 'solanum-gold.ico' } elseif ($tier -eq 'alpha') { 'solanum-christmas.ico' } elseif ($tier -eq 'beta') { 'app-christmas.ico' } else { 'app.ico' }
+          $enforcement = if ($isPaid) { 'enforced' } else { 'off' }
+          $issPath = Join-Path $outDir 'installer\automatoes.iss'
+          $distOut = Join-Path $work 'dist'
+          New-Item -ItemType Directory -Force -Path $distOut | Out-Null
+          & $iscc /Qp "/DAppVersion=$appVer" "/DSourceDir=$appDir" "/DTier=$tier" "/DLicenseEnforcement=$enforcement" "/DSetupBaseName=$setupBase" "/DOutputDir=$distOut" "/DIconPath=$(Join-Path $outDir $iconFile)" $issPath
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          $setupPath = Join-Path $distOut $setupName
+          if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) { throw "ISCC did not produce $setupName" }
+
+          $record.setupSha256 = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $record.manifestSha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          ConvertTo-Json -InputObject $record -Depth 3 | Set-Content -LiteralPath $recordPath -Encoding utf8
+
+          # Upload Setup EXE (+ Automatoes.exe unless single_asset) and metadata directly to draft release.
+          Upload-RelAsset $setupPath $setupName
+          if ($env:SINGLE_ASSET -ne 'true') {
+            Upload-RelAsset $setupPath 'Automatoes.exe'
+          }
+          Upload-RelAsset $manifestPath 'manifest.txt'
+          Upload-RelAsset $recordPath 'build-record.json'
+          Write-Host "  $tier FINALIZED (repacked) directly to draft release $releaseId"
 
   exe:
     needs: plan
+    if: needs.plan.outputs.mode == 'build'
     name: build (${{ matrix.tier }})
     strategy:
       fail-fast: false
@@ -273,11 +626,16 @@ jobs:
           TIER: ${{ matrix.tier }}
           BUILD_LABEL: ${{ inputs.build_label }}
           LICENSE_ENFORCEMENT: ${{ inputs.license_enforcement || 'off' }}
+          RELEASE_IDS: ${{ inputs.release_ids }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || 'kimberlite22/automatoes-release' }}
+          RELEASE_UPLOAD_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
+          SINGLE_ASSET: ${{ inputs.single_asset || 'false' }}
           # A shipped build refuses to compile without the P-256 envelope public key. The public
           # key is not a secret, so it rides as a repository variable on the runner repo.
           AUTOMATOES_ENVELOPE_PUBLIC_KEY: ${{ vars.AUTOMATOES_ENVELOPE_PUBLIC_KEY }}
         run: |
           $ErrorActionPreference = 'Continue'
+          if ($env:TIER -notin @('stable', 'beta', 'solanum', 'solanum-max', 'alpha', 'dev')) { Write-Host 'Refused tier'; exit 1 }
           $enforcement = if ($env:LICENSE_ENFORCEMENT) { $env:LICENSE_ENFORCEMENT.Trim().ToLowerInvariant() } else { 'off' }
           if ($enforcement -notin @('off', 'shadow', 'enforced')) { Write-Host 'Refused license_enforcement'; exit 1 }
           $buildArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\build-local-exe.ps1', '-Tier', $env:TIER, '-LicenseEnforcement', $enforcement)
@@ -297,6 +655,20 @@ jobs:
             if ($env:BUILD_LABEL -notmatch '^v\d+\.\d+\.\d+(-(test|beta|alpha|solanum|solanum-max)\.\d+)?$') { Write-Host 'Refused build_label'; exit 1 }
             $buildArgs += @('-BuildLabel', $env:BUILD_LABEL)
           }
+          $directReleaseId = ''
+          if ($env:QUIET -eq '1' -and $env:RELEASE_IDS -and $env:RELEASE_UPLOAD_TOKEN) {
+            if ($env:RELEASE_IDS.Contains('=')) {
+              foreach ($entry in @($env:RELEASE_IDS -split '[,\s]+' | Where-Object { $_ })) {
+                if ($entry -match '^([a-z0-9-]+)=(\d+)$' -and $Matches[1].ToLowerInvariant() -eq $env:TIER.ToLowerInvariant()) { $directReleaseId = $Matches[2] }
+              }
+            } elseif ($env:RELEASE_IDS.Trim() -match '^\d+$') {
+              $directReleaseId = $env:RELEASE_IDS.Trim()
+            }
+          }
+          $isPaidDirect = ($directReleaseId -and $env:TIER -in @('solanum', 'solanum-max'))
+          if ($isPaidDirect) {
+            $buildArgs += '-SkipInstaller'
+          }
           $log = "$env:RUNNER_TEMP\build.log"
           $clock = [Diagnostics.Stopwatch]::StartNew()
           if ($env:QUIET) {
@@ -305,13 +677,79 @@ jobs:
             & powershell @buildArgs 2>&1 | Tee-Object -FilePath $log
           }
           $code = $LASTEXITCODE
+          if ($code -eq 0 -and $directReleaseId) {
+            $ErrorActionPreference = 'Stop'
+            try {
+              . .\tools\build_finish.ps1
+              . .\tools\test_cloud.ps1
+              . .\tools\release_direct.ps1
+              $relRepo = $env:RELEASE_REPO
+              $relToken = $env:RELEASE_UPLOAD_TOKEN.Trim()
+              $appDir = Join-Path $env:GITHUB_WORKSPACE 'dist\Automatoes'
+              $manifestPath = Join-Path $appDir 'manifest.txt'
+              if ($isPaidDirect) {
+                Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $manifestPath -AssetName 'manifest.txt' -Token $relToken | Out-Null
+                $sigPath = Join-Path $appDir 'manifest.sig'
+                $deadline = [DateTime]::UtcNow.AddSeconds(120)
+                $gotSig = $false
+                while ([DateTime]::UtcNow -lt $deadline) {
+                  $hit = @(Get-DraftReleaseAssets -Repository $relRepo -ReleaseId $directReleaseId -Token $relToken | Where-Object { "$($_.name)" -ceq 'manifest.sig' }) | Select-Object -First 1
+                  if ($hit) {
+                    Download-DraftReleaseAsset -Repository $relRepo -AssetId ([string]$hit.id) -OutPath $sigPath -Token $relToken
+                    $gotSig = $true
+                    break
+                  }
+                  Start-Sleep -Seconds 1
+                }
+                if (-not $gotSig) { throw 'Timed out waiting for locally signed manifest.sig on draft release' }
+                $keySource = Join-Path $env:GITHUB_WORKSPACE 'native\session-helper\build_tables.rs'
+                if (-not (Test-Path -LiteralPath $keySource -PathType Leaf)) {
+                  $keySource = Join-Path $env:GITHUB_WORKSPACE 'native\session-helper\build.rs'
+                }
+                @'
+                const fs = require('fs'), crypto = require('crypto');
+                const raw = fs.readFileSync(process.argv[4], 'utf8').match(/const RAW_RELEASE_KEY: \[u8; 32\] = \[([^\]]+)\]/)[1];
+                const pub = Buffer.from(raw.match(/0x[0-9a-f]{2}/gi).map(Number));
+                const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100','hex'), pub]), format: 'der', type: 'spki' });
+                const msg = Buffer.concat([Buffer.from('automatoes-manifest\n'), fs.readFileSync(process.argv[2])]);
+                if (!crypto.verify(null, msg, key, fs.readFileSync(process.argv[3]))) throw Error('Invalid manifest signature');
+                '@ | node - $manifestPath $sigPath $keySource
+                if ($LASTEXITCODE -ne 0) { throw 'manifest.sig verification failed' }
+                $appVer = if ($env:BUILD_LABEL -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { (Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'VERSION') -Raw).Trim() }
+                $setupPath = Get-AppSetupPath -RepoRoot $env:GITHUB_WORKSPACE -Tier $env:TIER -BuildLabel $env:BUILD_LABEL -AppVersion $appVer
+                New-AppInstaller -RepoRoot $env:GITHUB_WORKSPACE -Folder $appDir -Tier $env:TIER -AppVersion $appVer `
+                  -SetupPath $setupPath -IconPath (Join-Path $env:GITHUB_WORKSPACE 'assets\solanum-gold.ico') -LicenseEnforcement enforced *>> $log
+                $startState = Get-BuildStartState -RepoRoot $env:GITHUB_WORKSPACE
+                Write-BuildRecord -RepoRoot $env:GITHUB_WORKSPACE -Tier $env:TIER -BuildLabel $env:BUILD_LABEL `
+                  -SetupPath $setupPath -ManifestPath $manifestPath -StartState $startState | Out-Null
+              }
+              $setupFile = Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'dist') -Filter 'Automatoes*-Setup*.exe' | Select-Object -First 1
+              $recordPath = Join-Path $env:GITHUB_WORKSPACE 'dist\build-record.json'
+              if (-not $setupFile -or -not (Test-Path -LiteralPath $recordPath -PathType Leaf)) {
+                throw 'Installer or build-record.json missing before direct upload'
+              }
+              Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $setupFile.FullName -AssetName $setupFile.Name -Token $relToken | Out-Null
+              if ($env:SINGLE_ASSET -ne 'true') {
+                Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $setupFile.FullName -AssetName 'Automatoes.exe' -Token $relToken | Out-Null
+              }
+              if (-not $isPaidDirect) {
+                Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $manifestPath -AssetName 'manifest.txt' -Token $relToken | Out-Null
+              }
+              Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $recordPath -AssetName 'build-record.json' -Token $relToken | Out-Null
+              'direct_uploaded=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            } catch {
+              "Direct draft release upload failed: $($_.Exception.Message)" | Out-File -FilePath $log -Append -Encoding utf8
+              $code = 1
+            }
+            $ErrorActionPreference = 'Continue'
+          }
           # The installer is the build: the app itself is a folder (dist\Automatoes) inside it.
           $state = if ($code -eq 0 -and (Test-Path dist\Automatoes*-Setup*.exe)) { 'PASS' } else { 'FAIL' }
           Write-Host ('  {0,-7} {1} {2,7:N0}s' -f $env:TIER, $state, $clock.Elapsed.TotalSeconds)
           if ($state -eq 'FAIL') { exit 1 }
 
       - name: Seal the build
-        if: always() && env.QUIET == '1'
+        if: always() && env.QUIET == '1' && steps.build.outputs.direct_uploaded != 'true'
         env:
           LOG_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
           TIER: ${{ matrix.tier }}
@@ -333,7 +771,7 @@ jobs:
           Remove-Item $zip, $stage -Recurse -Force
 
       - name: Keep the sealed build
-        if: always() && env.QUIET == '1'
+        if: always() && env.QUIET == '1' && steps.build.outputs.direct_uploaded != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.tier }}
@@ -443,6 +881,25 @@ jobs:
         with:
           path: ${{ runner.temp }}/ws-cache
           key: ${{ steps.ws-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded workspace caches
+        if: steps.ws-pack.outputs.save == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-
+          KEEP_KEY: ${{ steps.ws-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+              foreach ($old in $entries) {
+                & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+              }
+            }
+          } catch { }
+          exit 0
 
       # Runs AFTER Keep the sealed build so build-cloud.ps1 downloads the installer immediately
       # without waiting for cache saving. Double-scrubs workspace artifacts and verifies zero

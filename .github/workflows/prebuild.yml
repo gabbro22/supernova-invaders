@@ -322,11 +322,11 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ws-cache
-          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
+          # A fallback also supplies ws-sealer.exe. Keep its source and dependencies in every key.
+          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
           restore-keys: |
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-${{ steps.rust-key.outputs.week }}-
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
 
       - name: Unpack encrypted workspace cache and sync mtimes
         env:
@@ -563,7 +563,7 @@ jobs:
             $native = Join-Path $env:GITHUB_WORKSPACE 'native'
             Clear-ShippingRustSensitiveArtifacts -Native $native
             $relDir = Join-Path $native 'target\release'
-            $libCrates = @('automatoes','engine','window','session-helper','session_helper','session-shell','session_shell','session-client','session_client','screen-check','screen_check','text-reader','text_reader','software-raster','software_raster','sandbox')
+            $libCrates = @('automatoes','build-support','build_support','win-support','win_support','engine','window','session-helper','session_helper','session-shell','session_shell','session-client','session_client','screen-check','screen_check','text-reader','text_reader','software-raster','software_raster','sandbox')
             $dirPattern = '^(' + (($libCrates | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(-|$)'
             $filePattern = '^(lib)?(' + (($libCrates | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')[-.]'
             $relPaths = New-Object 'System.Collections.Generic.List[string]'

@@ -483,7 +483,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: summary-${{ matrix.suite }}
-          overwrite: ${{ github.run_attempt != '1' }}
           path: ${{ runner.temp }}/summary/
           retention-days: 1
           if-no-files-found: ignore
@@ -515,7 +514,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sealed-${{ matrix.suite }}
-          overwrite: ${{ github.run_attempt != '1' }}
           path: ${{ runner.temp }}/sealed/
           retention-days: 1
           if-no-files-found: ignore
@@ -525,7 +523,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: report-${{ matrix.suite }}
-          overwrite: ${{ github.run_attempt != '1' }}
           path: |
             report/test-runs/*.md
             report/test-runs/junit/
@@ -707,10 +704,7 @@ jobs:
           $lines = @()
           if (Test-Path report/summary.txt) { $lines = @(Get-Content report/summary.txt | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
           $failed = @($lines | Where-Object { $_ -match '\sFAIL\b' } | ForEach-Object { ($_ -split '\s+')[0] })
-          if ($env:OK -eq 'true' -and [int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
-            # Test names stay in the sealed logs. The checking PC identifies the recovered jobs.
-            $head = 'orch-tests: FLAKY (passed on retry, check the first attempt)'
-          } elseif ($env:OK -eq 'true') {
+          if ($env:OK -eq 'true') {
             $head = 'orch-tests: pass ' + (($lines | Where-Object { $_ -match '^total' }) -join ' ')
           } else {
             $why = if ($failed.Count) { 'failed suites: ' + ($failed -join ', ') } else { 'the run did not finish, see the log' }
@@ -728,7 +722,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-report-${{ github.run_id }}
-          overwrite: ${{ github.run_attempt != '1' }}
           path: report/
           retention-days: 14
           if-no-files-found: ignore

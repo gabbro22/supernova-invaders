@@ -322,23 +322,29 @@ jobs:
           $repo = $env:RELEASE_REPO
           $relToken = $env:RELEASE_UPLOAD_TOKEN.Trim()
 
-          function Invoke-RelApi([string]$Method, [string]$Path, [string]$OutFile = '') {
+          function Invoke-RelApi([string]$Method, [string]$Path, [string]$OutFile = '', [int]$Timeout = 30) {
             $headers = @{ Authorization = "Bearer $relToken"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'Automatoes-Build/1.0' }
             if ($OutFile) {
               $headers['Accept'] = 'application/octet-stream'
-              Invoke-WebRequest -Uri "https://api.github.com/repos/$repo/$Path" -Method $Method -Headers $headers -OutFile $OutFile -UseBasicParsing
+              Invoke-WebRequest -Uri "https://api.github.com/repos/$repo/$Path" -Method $Method -Headers $headers -OutFile $OutFile -UseBasicParsing -TimeoutSec $Timeout
               return $null
             }
-            return Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/$Path" -Method $Method -Headers $headers -UseBasicParsing
+            return Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/$Path" -Method $Method -Headers $headers -UseBasicParsing -TimeoutSec $Timeout
           }
           function Wait-DraftAsset([string]$AssetName, [string]$DestPath, [int]$TimeoutSec = 90) {
             $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
             while ([DateTime]::UtcNow -lt $deadline) {
-              $assets = @(Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100")
-              $hit = @($assets | Where-Object { "$($_.name)" -ceq $AssetName }) | Select-Object -First 1
-              if ($hit) {
-                Invoke-RelApi 'Get' "releases/assets/$($hit.id)" $DestPath | Out-Null
-                return $true
+              try {
+                $remaining = [math]::Max(1, [int]($deadline - [DateTime]::UtcNow).TotalSeconds)
+                $assets = Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100" -Timeout $remaining
+                $hit = $assets | Where-Object { $_.name -ceq $AssetName -and $_.state -ceq 'uploaded' } | Select-Object -First 1
+                if ($hit -and [DateTime]::UtcNow -lt $deadline) {
+                  $remaining = [math]::Max(1, [int]($deadline - [DateTime]::UtcNow).TotalSeconds)
+                  Invoke-RelApi 'Get' "releases/assets/$($hit.id)" $DestPath -Timeout $remaining | Out-Null
+                  return $true
+                }
+              } catch {
+                if ([int]$_.Exception.Response.StatusCode -notin @(404, 408, 429, 500, 502, 503, 504)) { throw }
               }
               Start-Sleep -Seconds 1
             }
@@ -694,8 +700,8 @@ jobs:
                 $gotSig = $false
                 while ([DateTime]::UtcNow -lt $deadline) {
                   $hit = @(Get-DraftReleaseAssets -Repository $relRepo -ReleaseId $directReleaseId -Token $relToken | Where-Object { "$($_.name)" -ceq 'manifest.sig' }) | Select-Object -First 1
-                  if ($hit) {
-                    Download-DraftReleaseAsset -Repository $relRepo -AssetId ([string]$hit.id) -OutPath $sigPath -Token $relToken
+                  if ($hit -and $hit.state -ceq 'uploaded') {
+                    Download-DraftReleaseAsset -Repository $relRepo -AssetId ([string]$hit.id) -OutPath $sigPath -Token $relToken -Deadline $deadline
                     $gotSig = $true
                     break
                   }

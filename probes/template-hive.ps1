@@ -118,9 +118,11 @@ function Build-Template($final) {
   & $env:HARNESS $final
   "  exit $LASTEXITCODE"
   Get-ChildItem $Default -Force -Filter 'NTUSER.DAT.automatoes-new*' | ForEach-Object { "  LEFT BEHIND: $($_.Name)" }
+  "  work key left: " + (Test-Path 'HKLM:\SOFTWARE\Automatoes\TemplateWork')
 }
 
 function Show-Hive($file) {
+  if (-not (Test-Path $file)) { "  no file at $file"; return }
   $copy = "C:\probe\look-$([guid]::NewGuid().ToString('N')).dat"
   Copy-Item $file $copy
   $h = [IntPtr]::Zero

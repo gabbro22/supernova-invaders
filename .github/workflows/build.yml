@@ -536,11 +536,11 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ws-cache
-          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
+          # A fallback also supplies ws-sealer.exe. Keep its source and dependencies in every key.
+          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
           restore-keys: |
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}-
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-${{ steps.rust-key.outputs.week }}-
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
 
       - name: Unpack encrypted workspace cache and sync mtimes
         id: ws-unpack

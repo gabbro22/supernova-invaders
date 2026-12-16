@@ -802,7 +802,7 @@ jobs:
             Clear-ShippingRustSensitiveArtifacts -Native $native
             $relDir = Join-Path $native 'target\release'
             $libCrates = @(
-              'automatoes', 'engine', 'window',
+              'automatoes', 'build-support', 'build_support', 'win-support', 'win_support', 'engine', 'window',
               'session-helper', 'session_helper',
               'session-shell', 'session_shell',
               'session-client', 'session_client',

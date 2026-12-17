@@ -201,7 +201,7 @@ jobs:
           const repo = process.env.RELEASE_REPO;
           const token = process.env.RELEASE_UPLOAD_TOKEN.trim();
           const singleAsset = process.env.SINGLE_ASSET === 'true';
-          const record = JSON.parse(fs.readFileSync(path.join(outDir, 'build-record.json'), 'utf8'));
+          const record = JSON.parse(fs.readFileSync(path.join(outDir, 'build-record.json'), 'utf8').replace(/^﻿/, ''));
           const setupName = String(record.setup || '').trim();
           const setupPath = path.join(outDir, setupName);
           const manifestPath = path.join(outDir, 'manifest.txt');

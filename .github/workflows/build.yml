@@ -351,13 +351,16 @@ jobs:
             return $false
           }
           function Upload-RelAsset([string]$FilePath, [string]$AssetName) {
-            # GitHub answers 422 when an asset with this name still exists: the asset list can lag a
-            # just-finished upload, so the delete below misses it. Delete again and retry.
+            # GitHub answers 422 when an asset with this name still exists, so the old copy is deleted
+            # first. Windows PowerShell 5.1 emits a JSON array from Invoke-RestMethod as one object;
+            # wrapping that in @() nests it, so assets are flattened one level before matching names.
             Add-Type -AssemblyName System.Net.Http
             for ($attempt = 1; $attempt -le 4; $attempt++) {
-              $assets = @(Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100")
+              $listed = Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100"
+              $assets = @(foreach ($item in @($listed)) { foreach ($a in @($item)) { $a } })
               foreach ($old in @($assets | Where-Object { "$($_.name)" -ceq $AssetName })) {
-                try { Invoke-RelApi 'Delete' "releases/assets/$($old.id)" | Out-Null } catch { }
+                try { Invoke-RelApi 'Delete' "releases/assets/$($old.id)" | Out-Null }
+                catch { Write-Host "  Could not delete the existing $AssetName (asset $($old.id)): $($_.Exception.Message)" }
               }
               $client = New-Object System.Net.Http.HttpClient
               $client.Timeout = [TimeSpan]::FromMinutes(10)

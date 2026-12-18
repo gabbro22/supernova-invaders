@@ -351,25 +351,34 @@ jobs:
             return $false
           }
           function Upload-RelAsset([string]$FilePath, [string]$AssetName) {
-            $assets = @(Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100")
-            foreach ($old in @($assets | Where-Object { "$($_.name)" -ceq $AssetName })) {
-              try { Invoke-RelApi 'Delete' "releases/assets/$($old.id)" | Out-Null } catch { }
-            }
+            # GitHub answers 422 when an asset with this name still exists: the asset list can lag a
+            # just-finished upload, so the delete below misses it. Delete again and retry.
             Add-Type -AssemblyName System.Net.Http
-            $client = New-Object System.Net.Http.HttpClient
-            $client.Timeout = [TimeSpan]::FromMinutes(10)
-            try {
-              $client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $relToken)
-              $client.DefaultRequestHeaders.UserAgent.ParseAdd('Automatoes-Build/1.0')
-              $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
-              $fs = [IO.File]::OpenRead($FilePath)
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+              $assets = @(Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100")
+              foreach ($old in @($assets | Where-Object { "$($_.name)" -ceq $AssetName })) {
+                try { Invoke-RelApi 'Delete' "releases/assets/$($old.id)" | Out-Null } catch { }
+              }
+              $client = New-Object System.Net.Http.HttpClient
+              $client.Timeout = [TimeSpan]::FromMinutes(10)
               try {
-                $content = New-Object System.Net.Http.StreamContent($fs)
-                $content.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue('application/octet-stream')
-                $resp = $client.PostAsync("https://uploads.github.com/repos/$repo/releases/$releaseId/assets?name=$([uri]::EscapeDataString($AssetName))", $content).GetAwaiter().GetResult()
-                if (-not $resp.IsSuccessStatusCode) { throw "Upload $AssetName failed: HTTP $([int]$resp.StatusCode)" }
-              } finally { $fs.Dispose() }
-            } finally { $client.Dispose() }
+                $client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $relToken)
+                $client.DefaultRequestHeaders.UserAgent.ParseAdd('Automatoes-Build/1.0')
+                $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
+                $fs = [IO.File]::OpenRead($FilePath)
+                try {
+                  $content = New-Object System.Net.Http.StreamContent($fs)
+                  $content.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue('application/octet-stream')
+                  $resp = $client.PostAsync("https://uploads.github.com/repos/$repo/releases/$releaseId/assets?name=$([uri]::EscapeDataString($AssetName))", $content).GetAwaiter().GetResult()
+                  if ($resp.IsSuccessStatusCode) { return }
+                  $status = [int]$resp.StatusCode
+                  $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                } finally { $fs.Dispose() }
+              } finally { $client.Dispose() }
+              if ($status -ne 422 -or $attempt -eq 4) { throw "Upload $AssetName failed: HTTP $status $body" }
+              Write-Host "  Upload $AssetName got HTTP 422 (attempt $attempt of 4): $body; deleting the existing asset and retrying"
+              Start-Sleep -Seconds (5 * $attempt)
+            }
           }
 
           if ($env:REPACK_MODE -eq 'changes' -and $tier -in @('beta', 'alpha')) {

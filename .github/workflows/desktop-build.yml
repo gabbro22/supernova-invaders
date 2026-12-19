@@ -1,0 +1,58 @@
+name: Windows desktop build
+run-name: ${{ inputs.run_key }}
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        type: string
+        required: true
+      run_key:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && (github.actor == github.repository_owner || github.actor == 'kimberlite22')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Validate request
+        shell: pwsh
+        env:
+          SOURCE_COMMIT: ${{ inputs.ref }}
+          RUN_KEY: ${{ inputs.run_key }}
+        run: |
+          if ($env:SOURCE_COMMIT -cnotmatch '^[a-f0-9]{40}$' -or $env:RUN_KEY -cnotmatch '^desktop-[a-f0-9]{32}$') { throw 'Invalid build request.' }
+      - name: Check out private revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ secrets.DESKTOP_SOURCE }}
+          ssh-key: ${{ secrets.DESKTOP_READ }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          show-progress: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify and package desktop
+        shell: pwsh
+        env:
+          SOURCE_COMMIT: ${{ inputs.ref }}
+          LOG_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SOURCE_COMMIT -or !$env:LOG_KEY) { throw 'Invalid source or missing log key.' }
+          $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP 'summary.txt'
+          $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP 'step.txt'
+          & pwsh -NoProfile -File scripts/cloud/tools/run-desktop.ps1 *> (Join-Path $env:RUNNER_TEMP 'worker.log')
+          if ($LASTEXITCODE) { throw 'Desktop build failed.' }
+      - name: Save encrypted results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-sealed
+          path: ${{ runner.temp }}/desktop.sealed
+          if-no-files-found: error
+          retention-days: 2

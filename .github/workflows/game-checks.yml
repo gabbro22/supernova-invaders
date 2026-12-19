@@ -1,0 +1,102 @@
+name: Game checks
+run-name: ${{ inputs.run_key || 'Validate game checks' }}
+on:
+  pull_request:
+    paths: ['.github/workflows/game-checks.yml']
+  workflow_dispatch:
+    inputs:
+      project:
+        type: choice
+        options: [one, two]
+        required: true
+      revision:
+        type: string
+        required: true
+      run_key:
+        type: string
+        required: true
+      log_key:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Validate workflow
+        run: |
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o lint.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  lint.tar.gz' | sha256sum --check
+          tar -xzf lint.tar.gz actionlint
+          ./actionlint .github/workflows/game-checks.yml
+
+  checks:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [place, workspace]
+    steps:
+      - name: Validate inputs
+        env:
+          REVISION: ${{ inputs.revision }}
+          PROJECT: ${{ inputs.project }}
+        run: |
+          if ($env:REVISION -cnotmatch '^[0-9a-f]{40}$' -or $env:PROJECT -cnotin 'one','two') { throw 'Invalid project or revision' }
+      - name: Check out private revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ inputs.project == 'one' && secrets.GAME_ONE_SOURCE || secrets.GAME_TWO_SOURCE }}
+          ssh-key: ${{ inputs.project == 'one' && secrets.GAME_ONE_READ || secrets.GAME_TWO_READ }}
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+          show-progress: false
+      - name: Prepare tools
+        if: matrix.suite == 'place'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP rokit.zip
+          Invoke-WebRequest https://github.com/rojo-rbx/rokit/releases/download/v1.2.0/rokit-1.2.0-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'f9ba1704014ff67d51e8005f605955c7c26d2429a5312a9419dc477fc310e96d') { throw 'Unexpected Rokit download' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/rokit"
+          $tool = "$env:RUNNER_TEMP/rokit/rokit.exe"
+          & $tool authenticate github --token "$env:GITHUB_TOKEN" --skip-parse *> $null
+          try {
+            & $tool install --no-trust-check *> $null
+            if ($LASTEXITCODE) { throw 'Tool installation failed' }
+          } finally { & $tool authenticate github --remove *> $null }
+          "$HOME/.rokit/bin" >> $env:GITHUB_PATH
+      - name: Run checks
+        env:
+          REVISION: ${{ inputs.revision }}
+          SUITE: ${{ matrix.suite }}
+          LOG_KEY: ${{ inputs.log_key }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:REVISION) { throw 'Revision mismatch' }
+          $log = Join-Path $env:RUNNER_TEMP checks.log
+          $env:GITHUB_SHA = $env:REVISION
+          $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP private-summary
+          $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP private-output
+          & powershell.exe -NoProfile -File tools/run-checks.ps1 -Suite $env:SUITE *> $log
+          if ($LASTEXITCODE -eq 0) { Write-Output 'PASS'; exit 0 }
+          . ./tools/test_seal.ps1
+          Protect-TestFile -InFile $log -OutFile "$env:RUNNER_TEMP/checks.sealed" -PublicKeyXml $env:LOG_KEY
+          throw 'FAIL. The encrypted failure report is available to the requester.'
+      - name: Keep encrypted failure report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-${{ matrix.suite }}
+          path: ${{ runner.temp }}/checks.sealed
+          if-no-files-found: ignore
+          retention-days: 7

@@ -325,7 +325,7 @@ jobs:
           $bucket = $now.ToString('yyyyMMdd')
           $family = if ($env:SUITE -like 'rust-slow*') {
             'rust-slow'
-          } elseif ($env:SUITE -like 'rust-window*') {
+          } elseif ($env:SUITE -like 'rust-window*' -or $env:SUITE -like 'rust-dev-editor*') {
             'rust-window'
           } elseif ($env:SUITE -like 'rust-engine*') {
             'rust-engine'

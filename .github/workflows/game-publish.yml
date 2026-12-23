@@ -1,54 +1,32 @@
 name: Game publish
-run-name: ${{ inputs.run_key || 'Validate game publish' }}
+run-name: ${{ inputs.revision && format('publish-{0}', inputs.revision) || 'Validate game publish' }}
 on:
   workflow_dispatch:
     inputs:
-      project:
-        type: choice
-        options: [one, two]
-        required: true
       revision:
+        description: The push that started this. What gets published is always the newest main.
         type: string
         required: true
-      run_key:
-        type: string
-        required: true
-      log_key:
-        type: string
-        required: true
-      tests:
-        type: boolean
-        default: true
-      always:
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
-# One after the other, so an older revision never replaces a newer one. A waiting one makes way for the next.
 concurrency:
-  group: publish-${{ inputs.project }}
+  group: publish
   cancel-in-progress: false
 
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
-      - name: Validate inputs
-        env:
-          REVISION: ${{ inputs.revision }}
-          PROJECT: ${{ inputs.project }}
-        run: |
-          if ($env:REVISION -cnotmatch '^[0-9a-f]{40}$' -or $env:PROJECT -cnotin 'one','two') { throw 'Invalid project or revision' }
-      - name: Check out private revision
+      - name: Check out main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          repository: ${{ inputs.project == 'one' && secrets.GAME_ONE_SOURCE || secrets.GAME_TWO_SOURCE }}
-          ssh-key: ${{ inputs.project == 'one' && secrets.GAME_ONE_READ || secrets.GAME_TWO_READ }}
-          ref: ${{ inputs.revision }}
+          repository: ${{ secrets.GAME_TWO_SOURCE }}
+          ssh-key: ${{ secrets.GAME_TWO_READ }}
+          ref: main
           persist-credentials: false
           show-progress: false
       - name: Prepare tools
@@ -68,40 +46,15 @@ jobs:
           "$HOME/.rokit/bin" >> $env:GITHUB_PATH
       - name: Publish
         env:
-          REVISION: ${{ inputs.revision }}
-          LOG_KEY: ${{ inputs.log_key }}
-          PUBLISH_TESTS: ${{ inputs.tests }}
-          PUBLISH_ALWAYS: ${{ inputs.always }}
-          ROBLOX_KEY_ONE: ${{ inputs.project == 'one' && secrets.GAME_ONE_PUBLISH || '' }}
-          ROBLOX_KEY_TWO: ${{ inputs.project == 'two' && secrets.GAME_TWO_PUBLISH || '' }}
+          ROBLOX_KEY: ${{ secrets.GAME_TWO_PUBLISH }}
+          GAME_PUBLIC_SUMMARY: ${{ runner.temp }}/summary.txt
         run: |
-          if ((git rev-parse HEAD) -cne $env:REVISION) { throw 'Revision mismatch' }
-          $env:ROBLOX_KEY = "$env:ROBLOX_KEY_ONE$env:ROBLOX_KEY_TWO"
-          $env:ROBLOX_KEY_ONE = $env:ROBLOX_KEY_TWO = ''
-          $log = Join-Path $env:RUNNER_TEMP publish.log
-          $summary = Join-Path $env:RUNNER_TEMP public-summary.txt
-          $env:GITHUB_SHA = $env:REVISION
-          $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP private-summary
-          $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP private-output
-          $env:GAME_PUBLIC_SUMMARY = $summary
           # Windows PowerShell can't use the modules of this PowerShell, which it would find through Node.
-          $modules = $env:PSModulePath
           $env:PSModulePath = ''
-          & node tools/publish.mjs *> $log
+          # The full output shows code of a private game.
+          & node tools/publish.mjs *> "$env:RUNNER_TEMP/publish.log"
           $code = $LASTEXITCODE
-          $env:PSModulePath = $modules
-          if (Test-Path -LiteralPath $summary -PathType Leaf) {
-            Get-Content -LiteralPath $summary | Where-Object { $_.Length -le 160 -and $_ -cmatch '^(suite|report)\s+[A-Za-z0-9_./:=,+\- %()]+$' }
+          foreach ($line in [IO.File]::ReadAllLines($env:GAME_PUBLIC_SUMMARY)) {
+            if ($line.Length -le 160 -and $line -cmatch '^(suite|report)\s+[A-Za-z0-9_./:=,+\- %()]+$') { $line }
           }
-          . ./tools/test_seal.ps1
-          Protect-TestFile -InFile $log -OutFile "$env:RUNNER_TEMP/publish.sealed" -PublicKeyXml $env:LOG_KEY
-          if ($code) { throw 'FAIL. The encrypted report is available to the requester.' }
-          Write-Output 'PASS'
-      - name: Keep encrypted report
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: sealed-publish
-          path: ${{ runner.temp }}/publish.sealed
-          if-no-files-found: ignore
-          retention-days: 7
+          exit $code

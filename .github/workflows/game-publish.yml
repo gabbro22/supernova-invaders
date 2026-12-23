@@ -18,7 +18,7 @@ concurrency:
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out main
@@ -33,28 +33,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          $zip = Join-Path $env:RUNNER_TEMP rokit.zip
-          Invoke-WebRequest https://github.com/rojo-rbx/rokit/releases/download/v1.2.0/rokit-1.2.0-windows-x86_64.zip -OutFile $zip
-          if ((Get-FileHash $zip).Hash -ne 'f9ba1704014ff67d51e8005f605955c7c26d2429a5312a9419dc477fc310e96d') { throw 'Unexpected Rokit download' }
-          Expand-Archive $zip "$env:RUNNER_TEMP/rokit"
-          $tool = "$env:RUNNER_TEMP/rokit/rokit.exe"
-          & $tool authenticate github --token "$env:GITHUB_TOKEN" --skip-parse *> $null
-          try {
-            & $tool install --no-trust-check *> $null
-            if ($LASTEXITCODE) { throw 'Tool installation failed' }
-          } finally { & $tool authenticate github --remove *> $null }
-          "$HOME/.rokit/bin" >> $env:GITHUB_PATH
+          curl -fsSL --retry 3 https://github.com/rojo-rbx/rokit/releases/download/v1.2.0/rokit-1.2.0-linux-x86_64.zip -o "$RUNNER_TEMP/rokit.zip"
+          echo "951a7f3ec3d2a5e021fd1867d32f69f010ee4c2927f644b759578afc59c65fc0  $RUNNER_TEMP/rokit.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/rokit.zip" rokit -d "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/rokit"
+          "$RUNNER_TEMP/rokit" authenticate github --token "$GITHUB_TOKEN" --skip-parse > /dev/null
+          trap '"$RUNNER_TEMP/rokit" authenticate github --remove > /dev/null' EXIT
+          "$RUNNER_TEMP/rokit" install --no-trust-check > /dev/null
+          echo "$HOME/.rokit/bin" >> "$GITHUB_PATH"
       - name: Publish
         env:
           ROBLOX_KEY: ${{ secrets.GAME_TWO_PUBLISH }}
-          GAME_PUBLIC_SUMMARY: ${{ runner.temp }}/summary.txt
         run: |
-          # Windows PowerShell can't use the modules of this PowerShell, which it would find through Node.
-          $env:PSModulePath = ''
           # The full output shows code of a private game.
-          & node tools/publish.mjs *> "$env:RUNNER_TEMP/publish.log"
-          $code = $LASTEXITCODE
-          foreach ($line in [IO.File]::ReadAllLines($env:GAME_PUBLIC_SUMMARY)) {
-            if ($line.Length -le 160 -and $line -cmatch '^(suite|report)\s+[A-Za-z0-9_./:=,+\- %()]+$') { $line }
-          }
-          exit $code
+          set -o pipefail
+          node tools/publish.mjs 2>&1 | grep -E '^report [A-Za-z0-9_./:=,+ %()-]{1,150}$'

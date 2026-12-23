@@ -84,8 +84,12 @@ jobs:
           $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP private-summary
           $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP private-output
           $env:GAME_PUBLIC_SUMMARY = $summary
+          # Windows PowerShell can't use the modules of this PowerShell, which it would find through Node.
+          $modules = $env:PSModulePath
+          $env:PSModulePath = ''
           & node tools/publish.mjs *> $log
           $code = $LASTEXITCODE
+          $env:PSModulePath = $modules
           if (Test-Path -LiteralPath $summary -PathType Leaf) {
             Get-Content -LiteralPath $summary | Where-Object { $_.Length -le 160 -and $_ -cmatch '^(suite|report)\s+[A-Za-z0-9_./:=,+\- %()]+$' }
           }

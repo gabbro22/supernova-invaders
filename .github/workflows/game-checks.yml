@@ -84,11 +84,30 @@ jobs:
         run: |
           if ((git rev-parse HEAD) -cne $env:REVISION) { throw 'Revision mismatch' }
           $log = Join-Path $env:RUNNER_TEMP checks.log
+          $summary = Join-Path $env:RUNNER_TEMP public-summary.txt
           $env:GITHUB_SHA = $env:REVISION
           $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP private-summary
           $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP private-output
+          $env:GAME_PUBLIC_SUMMARY = $summary
           & powershell.exe -NoProfile -File tools/run-checks.ps1 -Suite $env:SUITE *> $log
-          if ($LASTEXITCODE -eq 0) { Write-Output 'PASS'; exit 0 }
+          if ($LASTEXITCODE -eq 0) {
+            if (Test-Path -LiteralPath $summary -PathType Leaf) {
+              $all = @(Get-Content -LiteralPath $summary | Where-Object { $_ -ne '' })
+              $safe = @($all | Where-Object {
+                $_.Length -le 160 -and $_ -cmatch '^(suite|report)\s+[A-Za-z0-9_./:=,+\- %()]+$'
+              })
+              $safe | Select-Object -First 120 | ForEach-Object { Write-Output $_ }
+              if ($safe.Count -gt 120) {
+                Write-Output "summary truncated ($($safe.Count - 120) lines omitted)"
+              }
+              $filtered = $all.Count - $safe.Count
+              if ($filtered -gt 0) {
+                Write-Output "summary filtered ($filtered unsafe lines omitted)"
+              }
+            }
+            Write-Output 'PASS'
+            exit 0
+          }
           . ./tools/test_seal.ps1
           Protect-TestFile -InFile $log -OutFile "$env:RUNNER_TEMP/checks.sealed" -PublicKeyXml $env:LOG_KEY
           throw 'FAIL. The encrypted failure report is available to the requester.'

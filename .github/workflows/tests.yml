@@ -367,119 +367,6 @@ jobs:
             ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
             rust-lint-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
 
-      - name: Verify or cleanly install Rust toolchain
-        if: startsWith(matrix.suite, 'rust')
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $toolchainLog = Join-Path $env:RUNNER_TEMP 'toolchain.log'
-          function Write-ToolchainNote([string]$Message) {
-            $Message | Out-File -FilePath $toolchainLog -Append -Encoding utf8
-            if (-not $env:QUIET) { Write-Host $Message }
-          }
-          function Invoke-Logged([string]$Exe, [string[]]$ToolArgs) {
-            & $Exe @ToolArgs *>> $toolchainLog
-            return $LASTEXITCODE
-          }
-          $toml = Get-Content -LiteralPath 'native\rust-toolchain.toml' -Raw
-          $channelMatch = [regex]::Match($toml, '(?m)^\s*channel\s*=\s*"([^"]+)"')
-          if (-not $channelMatch.Success) {
-            Write-ToolchainNote 'Could not read channel from native\rust-toolchain.toml.'
-            if ($env:QUIET) { Write-Host 'Rust toolchain verification failed (output sealed).' }
-            exit 1
-          }
-          $channel = $channelMatch.Groups[1].Value
-
-          function Test-RustToolchainReady([string]$TargetChannel) {
-            $installed = (& rustup toolchain list 2>>$toolchainLog | Out-String)
-            if ($LASTEXITCODE -ne 0 -or $installed -notmatch "(?m)^$([regex]::Escape($TargetChannel))(?:-[^\s]+)?(?:\s|$)") {
-              return $false
-            }
-            $components = (& rustup component list --installed --toolchain $TargetChannel 2>>$toolchainLog | Out-String)
-            if ($LASTEXITCODE -ne 0 -or $components -notmatch '(?m)^clippy\b' -or $components -notmatch '(?m)^rustfmt\b') {
-              return $false
-            }
-            foreach ($check in @(
-              @('rustc', '--version'),
-              @('cargo', '--version'),
-              @('cargo', 'clippy', '--version'),
-              @('cargo', 'fmt', '--version')
-            )) {
-              $code = Invoke-Logged 'rustup' (@('run', $TargetChannel) + $check)
-              if ($code -ne 0) {
-                Write-ToolchainNote "Toolchain check failed for: rustup run $TargetChannel $($check -join ' ') (exit $code)"
-                return $false
-              }
-            }
-            return $true
-          }
-
-          if (Test-RustToolchainReady $channel) {
-            Write-ToolchainNote "Reusing verified Rust toolchain $channel (rustc, cargo, clippy and rustfmt ready)."
-            if ($env:QUIET) { Write-Host 'Rust toolchain ready (output sealed).' }
-            exit 0
-          }
-          Write-ToolchainNote "Rust toolchain $channel is incomplete or broken after cache restore; installing."
-          $firstInstallExit = Invoke-Logged 'rustup' @('toolchain', 'install', $channel, '--profile', 'minimal', '--component', 'clippy', '--component', 'rustfmt')
-          if ($firstInstallExit -eq 0 -and (Test-RustToolchainReady $channel)) {
-            Write-ToolchainNote "Verified Rust toolchain $channel after install."
-            if ($env:QUIET) { Write-Host 'Rust toolchain installed and verified (output sealed).' }
-            exit 0
-          }
-
-          $hostTriple = ''
-          $defaultInfo = (& rustup show active-toolchain 2>>$toolchainLog | Out-String)
-          $hostMatch = [regex]::Match($defaultInfo, '(?:x86_64|aarch64|i686)-[a-z0-9_]+-[a-z0-9_]+(?:-[a-z0-9_]+)?')
-          if ($hostMatch.Success) { $hostTriple = $hostMatch.Value }
-          if (-not $hostTriple) {
-            $vv = (& rustc -vV 2>>$toolchainLog | Out-String)
-            $vvMatch = [regex]::Match($vv, '(?m)^host:\s*(\S+)')
-            if ($vvMatch.Success) { $hostTriple = $vvMatch.Groups[1].Value }
-          }
-          $exactNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-          [void]$exactNames.Add($channel)
-          if ($hostTriple) { [void]$exactNames.Add("$channel-$hostTriple") }
-
-          Write-ToolchainNote "Initial install failed verification (install exit $firstInstallExit); uninstalling exact toolchain(s): $($exactNames -join ', ')."
-          foreach ($name in $exactNames) {
-            [void](Invoke-Logged 'rustup' @('toolchain', 'uninstall', $name))
-          }
-          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-          $tcRoot = Join-Path $rustupHome 'toolchains'
-          if (Test-Path -LiteralPath $tcRoot -PathType Container) {
-            $tcRootFull = [IO.Path]::GetFullPath($tcRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-            foreach ($name in $exactNames) {
-              $candidate = Join-Path $tcRoot $name
-              if (Test-Path -LiteralPath $candidate -PathType Container) {
-                $candidateFull = [IO.Path]::GetFullPath($candidate)
-                if ($candidateFull.StartsWith($tcRootFull, [StringComparison]::OrdinalIgnoreCase) -and
-                    [IO.Path]::GetDirectoryName($candidateFull).Equals($tcRootFull.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) {
-                  Write-ToolchainNote "Removing exact toolchain directory $candidateFull."
-                  try {
-                    Remove-Item -LiteralPath $candidateFull -Recurse -Force -ErrorAction Stop
-                  } catch {
-                    Write-ToolchainNote "Failed to remove toolchain directory $candidateFull ($($_.Exception.Message))."
-                    if ($env:QUIET) { Write-Host 'Rust toolchain cleanup failed (output sealed).' }
-                    exit 1
-                  }
-                }
-              }
-            }
-          }
-          $retryInstallExit = Invoke-Logged 'rustup' @('toolchain', 'install', $channel, '--profile', 'minimal', '--component', 'clippy', '--component', 'rustfmt')
-          if ($retryInstallExit -ne 0) {
-            Write-ToolchainNote "Clean install of Rust toolchain $channel failed (exit $retryInstallExit)."
-            if ($env:QUIET) { Write-Host "Rust toolchain install failed (exit $retryInstallExit; output sealed)." }
-            exit $retryInstallExit
-          }
-          if (-not (Test-RustToolchainReady $channel)) {
-            Write-ToolchainNote "Rust toolchain $channel failed post-install verification (rustc, cargo, clippy, rustfmt)."
-            if ($env:QUIET) { Write-Host 'Rust toolchain verification failed after clean install (output sealed).' }
-            exit 1
-          }
-          Write-ToolchainNote "Verified Rust toolchain $channel after clean install."
-          if ($env:QUIET) { Write-Host 'Rust toolchain cleanly installed and verified (output sealed).' }
-          exit 0
-
       - name: Set up sccache
         if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -610,7 +497,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path $env:RUNNER_TEMP 'report'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          foreach ($f in @((Join-Path $env:RUNNER_TEMP 'test.log'), (Join-Path $env:RUNNER_TEMP 'setup.log'), (Join-Path $env:RUNNER_TEMP 'toolchain.log'))) {
+          foreach ($f in @((Join-Path $env:RUNNER_TEMP 'test.log'), (Join-Path $env:RUNNER_TEMP 'setup.log'))) {
             if (Test-Path $f) { Copy-Item $f $stage }
           }
           $testRunsDir = Join-Path 'report' 'test-runs'

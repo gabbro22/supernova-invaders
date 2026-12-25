@@ -345,10 +345,18 @@ jobs:
           } else {
             $family
           }
+          $sccacheFamily = if ($family -eq 'rust-slow') {
+            'rust-engine'
+          } else {
+            $family
+          }
+          $sccacheSaver = $sccacheFamily
           "week=$week" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "bucket=$bucket" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "family=$family" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "saver=$saver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "sccache_family=$sccacheFamily" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "sccache_saver=$sccacheSaver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Restore the Rust cache
         id: rust-cache
@@ -490,9 +498,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\sccache
-          key: rust-sccache-v3-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ steps.rust-key.outputs.bucket }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          key: rust-sccache-v3-${{ steps.rust-key.outputs.sccache_family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ steps.rust-key.outputs.bucket }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
           restore-keys: |
-            rust-sccache-v3-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-${{ steps.rust-key.outputs.sccache_family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-rust-engine-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
             rust-sccache-v3-rust-window-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
             rust-sccache-v3-rust-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
 
@@ -693,29 +702,37 @@ jobs:
           exit 0
 
       - name: Save sccache
-        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.family
+        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.sccache_saver
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\sccache
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
       - name: Prune superseded sccache entries
-        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.family
+        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.sccache_saver
         env:
           GH_TOKEN: ${{ github.token }}
-          PREFIX: rust-sccache-v3-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-
+          SCCACHE_FAMILY: ${{ steps.rust-key.outputs.sccache_family }}
+          PREFIX: rust-sccache-v3-${{ steps.rust-key.outputs.sccache_family }}-${{ runner.os }}-
+          LEGACY_PREFIX: rust-sccache-v3-rust-slow-
           KEEP_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
         run: |
           $ErrorActionPreference = 'Continue'
-          try {
-            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $raw) {
-              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
-              foreach ($old in $entries) {
-                & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+          $prefixes = @($env:PREFIX)
+          if ($env:SCCACHE_FAMILY -eq 'rust-engine') {
+            $prefixes += $env:LEGACY_PREFIX
+          }
+          foreach ($prefix in $prefixes) {
+            try {
+              $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($prefix))&per_page=50" 2>$null
+              if ($LASTEXITCODE -eq 0 -and $raw) {
+                $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+                foreach ($old in $entries) {
+                  & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+                }
               }
-            }
-          } catch { }
+            } catch { }
+          }
           exit 0
 
   report:

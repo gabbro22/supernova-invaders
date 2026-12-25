@@ -16,9 +16,6 @@ name: tests
 run-name: ${{ inputs.run_key || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       ref:
@@ -27,6 +24,10 @@ on:
         default: ""
       run_key:
         description: Run name, so tools\test.ps1 can find this run
+        required: false
+        default: ""
+      jobs:
+        description: Comma-separated jobs to run (rust, web, or rust,web; blank runs all)
         required: false
         default: ""
 
@@ -42,17 +43,16 @@ env:
   LOGS: ${{ github.workspace }}/../logs
 
 jobs:
-  check:
-    name: ${{ matrix.job }}
+  rust:
+    name: rust
     if: >-
-      (vars.PARA_SOURCE_REPO == '' && vars.PARA_RUNNER_REPO == '') ||
-      (vars.PARA_SOURCE_REPO != '' && github.event_name == 'workflow_dispatch')
+      ((vars.PARA_SOURCE_REPO == '' && vars.PARA_RUNNER_REPO == '') ||
+      (vars.PARA_SOURCE_REPO != '' && github.event_name == 'workflow_dispatch')) &&
+      (inputs.jobs == '' || contains(format(',{0},', inputs.jobs), ',rust,'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        job: [rust, web]
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,25 +60,21 @@ jobs:
           ssh-key: ${{ vars.PARA_SOURCE_REPO != '' && secrets.PARA_DEPLOY_KEY || '' }}
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - if: matrix.job == 'rust'
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install lld
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends lld >/dev/null
+          fi
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       # Caches only the third-party crates, never this repo's own build.
-      - if: matrix.job == 'rust'
-        uses: Swatinem/rust-cache@v2
-      - if: matrix.job == 'web'
-        uses: pnpm/action-setup@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          package_json_file: web/package.json
-      - if: matrix.job == 'web'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-on-failure: true
       - name: Checks
-        run: bash tools/ci.sh ${{ matrix.job }}
+        run: bash tools/ci.sh rust
       - name: Seal the logs
         if: always() && env.QUIET != ''
         shell: pwsh
@@ -89,17 +85,68 @@ jobs:
           Compress-Archive -Path (Join-Path $env:LOGS '*') -DestinationPath $zip -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'sealed') | Out-Null
           . ./tools/seal.ps1
-          Protect-File -InFile $zip -OutFile (Join-Path $env:RUNNER_TEMP "sealed/${{ matrix.job }}.sealed") -PublicKeyXml $env:LOG_PUBLIC_KEY
+          Protect-File -InFile $zip -OutFile (Join-Path $env:RUNNER_TEMP 'sealed/rust.sealed') -PublicKeyXml $env:LOG_PUBLIC_KEY
       - uses: actions/upload-artifact@v4
         if: always() && env.QUIET != ''
         with:
-          name: sealed-${{ matrix.job }}
+          name: sealed-rust
           path: ${{ runner.temp }}/sealed/
           retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always() && env.QUIET == ''
         with:
-          name: logs-${{ matrix.job }}
+          name: logs-rust
+          path: ${{ env.LOGS }}
+          retention-days: 7
+      - name: Result
+        run: test "$(cat "$LOGS/failed")" = 0
+
+  web:
+    name: web
+    if: >-
+      ((vars.PARA_SOURCE_REPO == '' && vars.PARA_RUNNER_REPO == '') ||
+      (vars.PARA_SOURCE_REPO != '' && github.event_name == 'workflow_dispatch')) &&
+      (inputs.jobs == '' || contains(format(',{0},', inputs.jobs), ',web,'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.PARA_SOURCE_REPO || github.repository }}
+          ssh-key: ${{ vars.PARA_SOURCE_REPO != '' && secrets.PARA_DEPLOY_KEY || '' }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Checks
+        run: bash tools/ci.sh web
+      - name: Seal the logs
+        if: always() && env.QUIET != ''
+        shell: pwsh
+        env:
+          LOG_PUBLIC_KEY: ${{ vars.PARA_LOG_PUBLIC_KEY }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'logs.zip'
+          Compress-Archive -Path (Join-Path $env:LOGS '*') -DestinationPath $zip -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'sealed') | Out-Null
+          . ./tools/seal.ps1
+          Protect-File -InFile $zip -OutFile (Join-Path $env:RUNNER_TEMP 'sealed/web.sealed') -PublicKeyXml $env:LOG_PUBLIC_KEY
+      - uses: actions/upload-artifact@v4
+        if: always() && env.QUIET != ''
+        with:
+          name: sealed-web
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always() && env.QUIET == ''
+        with:
+          name: logs-web
           path: ${{ env.LOGS }}
           retention-days: 7
       - name: Result

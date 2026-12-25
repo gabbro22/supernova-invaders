@@ -430,7 +430,7 @@ jobs:
                     Write-Host "  Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4): $body; deleting the existing asset and retrying"
                     $retry.Add($entry)
                   }
-                  $remaining = @($retry)
+                  $remaining = $retry.ToArray()
                   $assets = $null
                   if ($remaining.Count -gt 0) { Start-Sleep -Seconds (5 * $attempt) }
                 } finally {
@@ -893,7 +893,7 @@ jobs:
                         "Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4): $body; retrying" | Out-File -FilePath $log -Append -Encoding utf8
                         $retry.Add($entry)
                       }
-                      $remaining = @($retry)
+                      $remaining = $retry.ToArray()
                       $assets = $null
                       if ($remaining.Count -gt 0) { Start-Sleep -Seconds (5 * $attempt) }
                     } finally {

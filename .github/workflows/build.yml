@@ -261,6 +261,12 @@ jobs:
       run:
         shell: powershell
     steps:
+      - name: Cache Inno Setup 6.7.0
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files (x86)\Inno Setup 6
+          key: innosetup-6.7.0-${{ runner.os }}
+
       - name: Repack pre-built folder with signed manifest or updated notes and upload to draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -350,38 +356,91 @@ jobs:
             }
             return $false
           }
-          function Upload-RelAsset([string]$FilePath, [string]$AssetName) {
-            # GitHub answers 422 when an asset with this name still exists, so the old copy is deleted
-            # first. Windows PowerShell 5.1 emits a JSON array from Invoke-RestMethod as one object;
+          function Get-RelAssets {
+            # Windows PowerShell 5.1 emits a JSON array from Invoke-RestMethod as one object;
             # wrapping that in @() nests it, so assets are flattened one level before matching names.
+            $listed = Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100"
+            return @(foreach ($item in @($listed)) { foreach ($a in @($item)) { if ($a) { $a } } })
+          }
+          function Upload-RelAssets([object[]]$Items, [object[]]$ExistingAssets = $null) {
+            # GitHub answers 422 when an asset with this name still exists, so old copies are deleted
+            # first. Reuse the caller's asset list when given, upload independent assets concurrently,
+            # and re-list only if an asset hits 422 and needs a retry.
+            $remaining = @($Items | Where-Object { $_ })
+            if ($remaining.Count -eq 0) { return }
             Add-Type -AssemblyName System.Net.Http
-            for ($attempt = 1; $attempt -le 4; $attempt++) {
-              $listed = Invoke-RelApi 'Get' "releases/$releaseId/assets?per_page=100"
-              $assets = @(foreach ($item in @($listed)) { foreach ($a in @($item)) { $a } })
-              foreach ($old in @($assets | Where-Object { "$($_.name)" -ceq $AssetName })) {
-                try { Invoke-RelApi 'Delete' "releases/assets/$($old.id)" | Out-Null }
-                catch { Write-Host "  Could not delete the existing $AssetName (asset $($old.id)): $($_.Exception.Message)" }
-              }
-              $client = New-Object System.Net.Http.HttpClient
-              $client.Timeout = [TimeSpan]::FromMinutes(10)
-              try {
-                $client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $relToken)
-                $client.DefaultRequestHeaders.UserAgent.ParseAdd('Automatoes-Build/1.0')
-                $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
-                $fs = [IO.File]::OpenRead($FilePath)
+            [System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max([System.Net.ServicePointManager]::DefaultConnectionLimit, 8)
+            $client = New-Object System.Net.Http.HttpClient
+            $client.Timeout = [TimeSpan]::FromMinutes(10)
+            try {
+              $client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $relToken)
+              $client.DefaultRequestHeaders.UserAgent.ParseAdd('Automatoes-Build/1.0')
+              $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
+              $assets = if ($null -ne $ExistingAssets) { @($ExistingAssets) } else { $null }
+              for ($attempt = 1; $attempt -le 4 -and $remaining.Count -gt 0; $attempt++) {
+                if ($null -eq $assets) { $assets = @(Get-RelAssets) }
+                $targetNames = @($remaining | ForEach-Object { $_.Name })
+                $deleteTasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+                $deleteMeta = New-Object 'System.Collections.Generic.List[hashtable]'
+                foreach ($old in @($assets | Where-Object { $targetNames -ccontains "$($_.name)" })) {
+                  $deleteTasks.Add($client.DeleteAsync("https://api.github.com/repos/$repo/releases/assets/$($old.id)"))
+                  $deleteMeta.Add(@{ Name = "$($old.name)"; Id = $old.id })
+                }
+                if ($deleteTasks.Count -gt 0) {
+                  try { [System.Threading.Tasks.Task]::WaitAll($deleteTasks.ToArray()) } catch { }
+                  for ($d = 0; $d -lt $deleteTasks.Count; $d++) {
+                    $dt = $deleteTasks[$d]
+                    if ($dt.IsFaulted) {
+                      Write-Host "  Could not delete the existing $($deleteMeta[$d].Name) (asset $($deleteMeta[$d].Id)): $($dt.Exception.GetBaseException().Message)"
+                    } elseif ($dt.IsCanceled) {
+                      Write-Host "  Could not delete the existing $($deleteMeta[$d].Name) (asset $($deleteMeta[$d].Id)): request canceled or timed out"
+                    } else {
+                      if (-not $dt.Result.IsSuccessStatusCode) {
+                        Write-Host "  Could not delete the existing $($deleteMeta[$d].Name) (asset $($deleteMeta[$d].Id)): HTTP $([int]$dt.Result.StatusCode)"
+                      }
+                      $dt.Result.Dispose()
+                    }
+                  }
+                }
+                $streams = New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
+                $tasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
                 try {
-                  $content = New-Object System.Net.Http.StreamContent($fs)
-                  $content.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue('application/octet-stream')
-                  $resp = $client.PostAsync("https://uploads.github.com/repos/$repo/releases/$releaseId/assets?name=$([uri]::EscapeDataString($AssetName))", $content).GetAwaiter().GetResult()
-                  if ($resp.IsSuccessStatusCode) { return }
-                  $status = [int]$resp.StatusCode
-                  $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                } finally { $fs.Dispose() }
-              } finally { $client.Dispose() }
-              if ($status -ne 422 -or $attempt -eq 4) { throw "Upload $AssetName failed: HTTP $status $body" }
-              Write-Host "  Upload $AssetName got HTTP 422 (attempt $attempt of 4): $body; deleting the existing asset and retrying"
-              Start-Sleep -Seconds (5 * $attempt)
-            }
+                  foreach ($entry in $remaining) {
+                    $fs = [IO.File]::OpenRead($entry.Path)
+                    $streams.Add($fs)
+                    $content = New-Object System.Net.Http.StreamContent($fs)
+                    $content.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue('application/octet-stream')
+                    $uri = "https://uploads.github.com/repos/$repo/releases/$releaseId/assets?name=$([uri]::EscapeDataString($entry.Name))"
+                    $tasks.Add($client.PostAsync($uri, $content))
+                  }
+                  try { [System.Threading.Tasks.Task]::WaitAll($tasks.ToArray()) } catch { }
+                  $retry = New-Object 'System.Collections.Generic.List[object]'
+                  for ($i = 0; $i -lt $remaining.Count; $i++) {
+                    $t = $tasks[$i]
+                    $entry = $remaining[$i]
+                    if ($t.IsFaulted) { throw "Upload $($entry.Name) failed: $($t.Exception.GetBaseException().Message)" }
+                    if ($t.IsCanceled) { throw "Upload $($entry.Name) failed: request canceled or timed out" }
+                    $resp = $t.Result
+                    try {
+                      if ($resp.IsSuccessStatusCode) { continue }
+                      $status = [int]$resp.StatusCode
+                      $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    } finally { $resp.Dispose() }
+                    if ($status -ne 422 -or $attempt -eq 4) { throw "Upload $($entry.Name) failed: HTTP $status $body" }
+                    Write-Host "  Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4): $body; deleting the existing asset and retrying"
+                    $retry.Add($entry)
+                  }
+                  $remaining = @($retry)
+                  $assets = $null
+                  if ($remaining.Count -gt 0) { Start-Sleep -Seconds (5 * $attempt) }
+                } finally {
+                  foreach ($fs in $streams) { $fs.Dispose() }
+                }
+              }
+            } finally { $client.Dispose() }
+          }
+          function Upload-RelAsset([string]$FilePath, [string]$AssetName) {
+            Upload-RelAssets -Items @(@{ Path = $FilePath; Name = $AssetName })
           }
 
           if ($env:REPACK_MODE -eq 'changes' -and $tier -in @('beta', 'alpha')) {
@@ -441,13 +500,18 @@ jobs:
           $record.manifestSha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
           ConvertTo-Json -InputObject $record -Depth 3 | Set-Content -LiteralPath $recordPath -Encoding utf8
 
-          # Upload Setup EXE (+ Automatoes.exe unless single_asset) and metadata directly to draft release.
-          Upload-RelAsset $setupPath $setupName
+          # Fetch existing draft assets once, then upload Setup EXE (+ Automatoes.exe unless single_asset)
+          # and metadata in parallel waves (matching finalize-fast).
+          $existingAssets = @(Get-RelAssets)
+          $binAssets = @(@{ Path = $setupPath; Name = $setupName })
           if ($env:SINGLE_ASSET -ne 'true') {
-            Upload-RelAsset $setupPath 'Automatoes.exe'
+            $binAssets += @{ Path = $setupPath; Name = 'Automatoes.exe' }
           }
-          Upload-RelAsset $manifestPath 'manifest.txt'
-          Upload-RelAsset $recordPath 'build-record.json'
+          Upload-RelAssets -Items $binAssets -ExistingAssets $existingAssets
+          Upload-RelAssets -Items @(
+            @{ Path = $manifestPath; Name = 'manifest.txt' }
+            @{ Path = $recordPath; Name = 'build-record.json' }
+          ) -ExistingAssets $existingAssets
           Write-Host "  $tier FINALIZED (repacked) directly to draft release $releaseId"
 
   exe:
@@ -559,6 +623,12 @@ jobs:
           restore-keys: |
             build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
             build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
+
+      - name: Cache Inno Setup 6.7.0
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files (x86)\Inno Setup 6
+          key: innosetup-6.7.0-${{ runner.os }}
 
       - name: Unpack encrypted workspace cache and sync mtimes
         id: ws-unpack
@@ -746,14 +816,96 @@ jobs:
               if (-not $setupFile -or -not (Test-Path -LiteralPath $recordPath -PathType Leaf)) {
                 throw 'Installer or build-record.json missing before direct upload'
               }
-              Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $setupFile.FullName -AssetName $setupFile.Name -Token $relToken | Out-Null
+              # Fetch existing draft assets once, then upload binaries and metadata in parallel waves (matching finalize-fast).
+              $binAssets = @(@{ Path = $setupFile.FullName; Name = $setupFile.Name })
               if ($env:SINGLE_ASSET -ne 'true') {
-                Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $setupFile.FullName -AssetName 'Automatoes.exe' -Token $relToken | Out-Null
+                $binAssets += @{ Path = $setupFile.FullName; Name = 'Automatoes.exe' }
               }
+              $metaAssets = @(@{ Path = $recordPath; Name = 'build-record.json' })
               if (-not $isPaidDirect) {
-                Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $manifestPath -AssetName 'manifest.txt' -Token $relToken | Out-Null
+                $metaAssets = @(@{ Path = $manifestPath; Name = 'manifest.txt' }) + $metaAssets
               }
-              Upload-DraftReleaseFile -Repository $relRepo -ReleaseId $directReleaseId -FilePath $recordPath -AssetName 'build-record.json' -Token $relToken | Out-Null
+              function Send-DirectAssetWave([object[]]$Items, [object[]]$ExistingAssets = $null) {
+                $remaining = @($Items | Where-Object { $_ })
+                if ($remaining.Count -eq 0) { return }
+                Add-Type -AssemblyName System.Net.Http
+                [System.Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max([System.Net.ServicePointManager]::DefaultConnectionLimit, 8)
+                $client = New-Object System.Net.Http.HttpClient
+                $client.Timeout = [TimeSpan]::FromMinutes(15)
+                try {
+                  $client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $relToken)
+                  $client.DefaultRequestHeaders.UserAgent.ParseAdd('Automatoes-Build/1.0')
+                  $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
+                  $assets = if ($null -ne $ExistingAssets) { @($ExistingAssets) } else { $null }
+                  for ($attempt = 1; $attempt -le 4 -and $remaining.Count -gt 0; $attempt++) {
+                    if ($null -eq $assets) {
+                      $listed = Get-DraftReleaseAssets -Repository $relRepo -ReleaseId $directReleaseId -Token $relToken
+                      $assets = @(foreach ($item in @($listed)) { foreach ($a in @($item)) { if ($a) { $a } } })
+                    }
+                    $targetNames = @($remaining | ForEach-Object { $_.Name })
+                    $deleteTasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+                    $deleteMeta = New-Object 'System.Collections.Generic.List[hashtable]'
+                    foreach ($old in @($assets | Where-Object { $targetNames -ccontains "$($_.name)" })) {
+                      $deleteTasks.Add($client.DeleteAsync("https://api.github.com/repos/$relRepo/releases/assets/$($old.id)"))
+                      $deleteMeta.Add(@{ Name = "$($old.name)"; Id = $old.id })
+                    }
+                    if ($deleteTasks.Count -gt 0) {
+                      try { [System.Threading.Tasks.Task]::WaitAll($deleteTasks.ToArray()) } catch { }
+                      for ($d = 0; $d -lt $deleteTasks.Count; $d++) {
+                        $dt = $deleteTasks[$d]
+                        if ($dt.IsFaulted) {
+                          "Could not delete old draft asset $($deleteMeta[$d].Name) ($($deleteMeta[$d].Id)): $($dt.Exception.GetBaseException().Message)" | Out-File -FilePath $log -Append -Encoding utf8
+                        } elseif ($dt.IsCanceled) {
+                          "Could not delete old draft asset $($deleteMeta[$d].Name) ($($deleteMeta[$d].Id)): request canceled or timed out" | Out-File -FilePath $log -Append -Encoding utf8
+                        } else {
+                          if (-not $dt.Result.IsSuccessStatusCode) {
+                            "Could not delete old draft asset $($deleteMeta[$d].Name) ($($deleteMeta[$d].Id)): HTTP $([int]$dt.Result.StatusCode)" | Out-File -FilePath $log -Append -Encoding utf8
+                          }
+                          $dt.Result.Dispose()
+                        }
+                      }
+                    }
+                    $streams = New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
+                    $tasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+                    try {
+                      foreach ($entry in $remaining) {
+                        $fs = [IO.File]::OpenRead($entry.Path)
+                        $streams.Add($fs)
+                        $content = New-Object System.Net.Http.StreamContent($fs)
+                        $content.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue('application/octet-stream')
+                        $uri = "https://uploads.github.com/repos/$relRepo/releases/$directReleaseId/assets?name=$([uri]::EscapeDataString($entry.Name))"
+                        $tasks.Add($client.PostAsync($uri, $content))
+                      }
+                      try { [System.Threading.Tasks.Task]::WaitAll($tasks.ToArray()) } catch { }
+                      $retry = New-Object 'System.Collections.Generic.List[object]'
+                      for ($i = 0; $i -lt $remaining.Count; $i++) {
+                        $t = $tasks[$i]
+                        $entry = $remaining[$i]
+                        if ($t.IsFaulted) { throw "Uploading $($entry.Name) to draft release $directReleaseId failed: $($t.Exception.GetBaseException().Message)" }
+                        if ($t.IsCanceled) { throw "Uploading $($entry.Name) to draft release $directReleaseId failed: request canceled or timed out" }
+                        $resp = $t.Result
+                        try {
+                          if ($resp.IsSuccessStatusCode) { continue }
+                          $status = [int]$resp.StatusCode
+                          $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                        } finally { $resp.Dispose() }
+                        if ($status -ne 422 -or $attempt -eq 4) { throw "Uploading $($entry.Name) to draft release $directReleaseId failed (HTTP $status): $body" }
+                        "Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4): $body; retrying" | Out-File -FilePath $log -Append -Encoding utf8
+                        $retry.Add($entry)
+                      }
+                      $remaining = @($retry)
+                      $assets = $null
+                      if ($remaining.Count -gt 0) { Start-Sleep -Seconds (5 * $attempt) }
+                    } finally {
+                      foreach ($fs in $streams) { $fs.Dispose() }
+                    }
+                  }
+                } finally { $client.Dispose() }
+              }
+              $listedExisting = Get-DraftReleaseAssets -Repository $relRepo -ReleaseId $directReleaseId -Token $relToken
+              $existingAssets = @(foreach ($item in @($listedExisting)) { foreach ($a in @($item)) { if ($a) { $a } } })
+              Send-DirectAssetWave -Items $binAssets -ExistingAssets $existingAssets
+              Send-DirectAssetWave -Items $metaAssets -ExistingAssets $existingAssets
               'direct_uploaded=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
             } catch {
               "Direct draft release upload failed: $($_.Exception.Message)" | Out-File -FilePath $log -Append -Encoding utf8

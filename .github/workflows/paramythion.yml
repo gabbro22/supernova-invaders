@@ -51,8 +51,6 @@ jobs:
       (inputs.jobs == '' || contains(format(',{0},', inputs.jobs), ',rust,'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,12 +58,6 @@ jobs:
           ssh-key: ${{ vars.PARA_SOURCE_REPO != '' && secrets.PARA_DEPLOY_KEY || '' }}
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - name: Install lld
-        run: |
-          if ! command -v ld.lld >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends lld >/dev/null
-          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

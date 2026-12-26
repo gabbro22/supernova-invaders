@@ -54,6 +54,7 @@ jobs:
       tiers: ${{ steps.check.outputs.tiers }}
       build_labels: ${{ steps.check.outputs.build_labels }}
       prebuild_key: ${{ steps.check.outputs.prebuild_key }}
+      fail_key: ${{ steps.check.outputs.fail_key }}
     steps:
       - name: Mask source repo and plan pre-build
         id: check
@@ -66,6 +67,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TIERS: ${{ inputs.tiers || 'beta,alpha,solanum,solanum-max' }}
           INPUT_FORCE: ${{ inputs.force || 'false' }}
+          FAIL_THRESHOLD: ${{ vars.PREBUILD_FAIL_THRESHOLD || '2' }}
         run: |
           set -euo pipefail
           if [ -z "$SOURCE_REPO" ] || ! [[ "$SOURCE_REPO" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
@@ -207,21 +209,73 @@ jobs:
             const labelsHash = crypto.createHash('sha256').update(labelsStr, 'utf8').digest('hex').slice(0, 12);
             const prebuildKey = `prebuild-${codeHash}-${labelsHash}`;
 
+            // Identify this workflow blob and key build entry scripts so fixing any of them resets
+            // the failure circuit breaker, while unrelated commits or tests.yml syncs keep it open.
+            let workflowHash = String(process.env.GITHUB_SHA || 'unknown').slice(0, 8);
+            try {
+              const wfObj = await ghJson(
+                `https://api.github.com/repos/${runnerRepo}/contents/.github/workflows/prebuild.yml?ref=${encodeURIComponent(process.env.GITHUB_SHA || '')}`,
+                ghToken
+              );
+              if (wfObj && typeof wfObj.sha === 'string' && /^[0-9a-f]{40}$/.test(wfObj.sha)) {
+                workflowHash = wfObj.sha.slice(0, 8);
+              }
+            } catch (e) {
+              console.warn(`Could not read prebuild.yml blob SHA; falling back to workflow commit (${e.message || e})`);
+            }
+            const failScopeCanonical = [
+              ['workflow', workflowHash],
+              ['tools/build-local-exe.ps1', findEntry(toolsTree, 'build-local-exe.ps1')?.sha || 'missing'],
+              ['tools/build_finish.ps1', findEntry(toolsTree, 'build_finish.ps1')?.sha || 'missing'],
+              ['tools/rust_build.ps1', findEntry(toolsTree, 'rust_build.ps1')?.sha || 'missing'],
+              ['tools/setup_name.ps1', findEntry(toolsTree, 'setup_name.ps1')?.sha || 'missing'],
+              ['tools/build_record.ps1', findEntry(toolsTree, 'build_record.ps1')?.sha || 'missing'],
+            ].map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+            const failScopeHash = crypto.createHash('sha256').update(failScopeCanonical, 'utf8').digest('hex').slice(0, 8);
+            const failKey = `prebuild-fail-${codeHash}-${labelsHash}-${failScopeHash}`;
+
             // Skip if an unexpired prebuild marker artifact already exists for this exact codeHash + labelsHash.
             if (!force) {
               const arts = await ghJson(`https://api.github.com/repos/${runnerRepo}/actions/artifacts?name=${encodeURIComponent(prebuildKey)}&per_page=5`, ghToken);
               const hit = (arts.artifacts || []).find((a) => !a.expired);
               if (hit) {
                 console.log(`Pre-build already up to date (${prebuildKey}, run ${hit.workflow_run?.id || 'unknown'})`);
-                fs.appendFileSync(process.env.GITHUB_OUTPUT, `needed=false\ncode_hash=${codeHash}\nprebuild_key=${prebuildKey}\n`);
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, `needed=false\ncode_hash=${codeHash}\nprebuild_key=${prebuildKey}\nfail_key=${failKey}\n`);
                 return;
+              }
+
+              const rawThreshold = String(process.env.FAIL_THRESHOLD ?? '2').trim();
+              let failThreshold = 2;
+              if (/^\d+$/.test(rawThreshold)) {
+                failThreshold = Number(rawThreshold);
+              } else if (rawThreshold !== '') {
+                console.warn(`Invalid PREBUILD_FAIL_THRESHOLD '${rawThreshold}'; using default 2.`);
+              }
+              if (failThreshold > 0) {
+                const failArts = await ghJson(`https://api.github.com/repos/${runnerRepo}/actions/artifacts?name=${encodeURIComponent(failKey)}&per_page=10`, ghToken);
+                const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+                const failedRuns = new Set();
+                for (const a of (failArts.artifacts || [])) {
+                  if (!a || a.expired) continue;
+                  const createdMs = Date.parse(a.created_at || '');
+                  if (Number.isFinite(createdMs) && createdMs < cutoffMs) continue;
+                  failedRuns.add(String(a.workflow_run?.id || a.id));
+                }
+                if (failedRuns.size >= failThreshold) {
+                  console.log(`Pre-build circuit breaker open: ${failKey} failed in ${failedRuns.size} run(s) within 24h (limit ${failThreshold}). Resets on code, build-script, tag, or prebuild.yml change, or after 24h; dispatch with force=true to retry (or set PREBUILD_FAIL_THRESHOLD=0 to disable).`);
+                  fs.appendFileSync(process.env.GITHUB_OUTPUT, `needed=false\ncode_hash=${codeHash}\nprebuild_key=${prebuildKey}\nfail_key=${failKey}\n`);
+                  return;
+                }
+                if (failedRuns.size > 0) {
+                  console.log(`Pre-build retrying ${failKey} after ${failedRuns.size} failed run(s) within 24h (limit ${failThreshold}).`);
+                }
               }
             }
 
             console.log(`Pre-build needed: ${prebuildKey} (${tiers.join(', ')})`);
             fs.appendFileSync(
               process.env.GITHUB_OUTPUT,
-              `needed=true\nsha=${sha}\ncode_hash=${codeHash}\ntiers=${JSON.stringify(tiers)}\nbuild_labels=${labelsStr}\nprebuild_key=${prebuildKey}\n`
+              `needed=true\nsha=${sha}\ncode_hash=${codeHash}\ntiers=${JSON.stringify(tiers)}\nbuild_labels=${labelsStr}\nprebuild_key=${prebuildKey}\nfail_key=${failKey}\n`
             );
           })().catch((err) => {
             console.error(err.message || err);
@@ -268,6 +322,10 @@ jobs:
           }
 
       - uses: actions/checkout@v4
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: checkout.workers
+          GIT_CONFIG_VALUE_0: '0'
         with:
           repository: ${{ secrets.SOURCE_REPO }}
           token: ${{ secrets.SOURCE_TOKEN }}
@@ -309,6 +367,9 @@ jobs:
           $saver = ($env:TIERS | ConvertFrom-Json) | Where-Object { (Get-CacheTier $_) -eq $cacheTier } | Select-Object -First 1
           "cache_tier=$cacheTier" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "cache_saver=$(($env:TIER -eq $saver).ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          # Match tools/build-local-exe.ps1 so paid tiers share encrypted workspace caches with build.yml.
+          $licenseEnforcement = if ($env:TIER -in @('solanum', 'solanum-max')) { 'enforced' } else { 'off' }
+          "license_enforcement=$licenseEnforcement" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Restore the Rust cache
         id: rust-cache
@@ -332,10 +393,10 @@ jobs:
         with:
           path: ${{ runner.temp }}/ws-cache
           # A fallback also supplies ws-sealer.exe. Keep its source and dependencies in every key.
-          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
+          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
           restore-keys: |
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
 
       - name: Cache Inno Setup 6.7.0
         uses: actions/cache@v4
@@ -435,8 +496,14 @@ jobs:
           $log = "$env:RUNNER_TEMP\build.log"
           $clock = [Diagnostics.Stopwatch]::StartNew()
           $ErrorActionPreference = 'Continue'
-          & powershell @buildArgs *> $log
-          $code = $LASTEXITCODE
+          $savedPsModulePath = $env:PSModulePath
+          try {
+            $env:PSModulePath = "$PSHOME\Modules"
+            & powershell @buildArgs *> $log
+            $code = $LASTEXITCODE
+          } finally {
+            $env:PSModulePath = $savedPsModulePath
+          }
           $ErrorActionPreference = 'Stop'
           if ($code -ne 0) {
             if ($env:LOG_PUBLIC_KEY -and (Test-Path -LiteralPath $log -PathType Leaf)) {
@@ -586,7 +653,7 @@ jobs:
         if: steps.ws-pack.outputs.save == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          PREFIX: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-
+          PREFIX: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-
           KEEP_KEY: ${{ steps.ws-cache.outputs.cache-primary-key }}
         run: |
           $ErrorActionPreference = 'Continue'
@@ -702,6 +769,7 @@ jobs:
           name: prebuild-idx-${{ needs.plan.outputs.code_hash }}
           path: ${{ runner.temp }}/idx/marker.txt
           retention-days: 3
+          compression-level: 0
 
       - name: Upload deduplication marker
         uses: actions/upload-artifact@v4
@@ -709,3 +777,26 @@ jobs:
           name: ${{ needs.plan.outputs.prebuild_key }}
           path: ${{ runner.temp }}/key/marker.txt
           retention-days: 3
+          compression-level: 0
+
+  record-failure:
+    needs: [plan, prebuild]
+    if: always() && needs.plan.outputs.needed == 'true' && needs.plan.outputs.fail_key != '' && needs.prebuild.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write opaque pre-build failure marker
+        shell: bash
+        env:
+          FAIL_KEY: ${{ needs.plan.outputs.fail_key }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fail"
+          printf '%s\n' "$FAIL_KEY" > "$RUNNER_TEMP/fail/marker.txt"
+
+      - name: Upload failure circuit-breaker marker
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.plan.outputs.fail_key }}
+          path: ${{ runner.temp }}/fail/marker.txt
+          retention-days: 1
+          compression-level: 0

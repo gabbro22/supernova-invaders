@@ -81,8 +81,8 @@ jobs:
     runs-on: ${{ contains(inputs.test_args, '-Suites ') && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 10
     outputs:
-      suites: ${{ steps.plan.outputs.suites }}
-      args: ${{ steps.plan.outputs.args }}
+      suites: ${{ steps.plan-fast.outputs.suites || steps.plan.outputs.suites }}
+      args: ${{ steps.plan-fast.outputs.args || steps.plan.outputs.args }}
     env:
       AUTOMATOES_ALLOW_LOCAL: '1'
       AUTOMATOES_NO_ELEVATE: '1'
@@ -91,8 +91,82 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Mask and plan (fast)
+        id: plan-fast
+        if: contains(inputs.test_args, '-Suites ')
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          TEST_ARGS: ${{ inputs.test_args }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          if (process.env.QUIET === '1') {
+            const repo = String(process.env.SOURCE_REPO || '');
+            if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) {
+              console.error('Missing or invalid SOURCE_REPO secret on runner repo');
+              process.exit(1);
+            }
+            const [owner, slug] = repo.split('/', 2);
+            const tokens = [repo, slug];
+            if (owner !== process.env.GITHUB_REPOSITORY_OWNER) tokens.push(owner);
+            for (const token of tokens) {
+              console.log(`::add-mask::${token}`);
+              const lower = token.toLowerCase();
+              if (lower !== token) console.log(`::add-mask::${lower}`);
+            }
+            if (process.env.GITHUB_EVENT_NAME !== 'schedule') {
+              const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+              const ref = String(ev?.inputs?.ref || '');
+              if (!/^[0-9a-f]{40}$/.test(ref)) {
+                throw new Error('Refused ref: runner mode requires a 40-character commit SHA');
+              }
+            }
+          }
+          const requested = String(process.env.TEST_ARGS || '').split(/\s+/).filter(Boolean);
+          let runArgs;
+          if (process.env.GITHUB_EVENT_NAME === 'pull_request') {
+            runArgs = ['-Changed'];
+          } else if (requested.length > 0) {
+            const bad = requested.filter((a) => !/^-?[A-Za-z][A-Za-z0-9_,-]*$/.test(a));
+            if (bad.length > 0) {
+              console.error(`Refused test_args: ${bad.join(' ')}`);
+              process.exit(1);
+            }
+            runArgs = requested;
+          } else {
+            runArgs = ['-NoCache'];
+          }
+          const jobArgs = [];
+          let planned = '';
+          for (let i = 0; i < runArgs.length; i++) {
+            if (runArgs[i].toLowerCase() === '-only') { i++; continue; }
+            if (runArgs[i].toLowerCase() === '-suites') {
+              if (i + 1 >= runArgs.length) {
+                console.error('Missing -Suites value');
+                process.exit(1);
+              }
+              planned = runArgs[++i];
+              continue;
+            }
+            jobArgs.push(runArgs[i]);
+          }
+          if (!planned) {
+            console.error('Missing -Suites value');
+            process.exit(1);
+          }
+          const suites = planned.split(',').filter(Boolean);
+          console.log(`Suites: ${suites.length ? suites.join(', ') : 'none'}`);
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `suites=${JSON.stringify(suites)}\nargs=${jobArgs.join(' ')}\n`,
+            'utf8',
+          );
+          NODE
+
       - name: Mask source repo and validate ref
-        if: env.QUIET == '1'
+        if: env.QUIET == '1' && !contains(inputs.test_args, '-Suites ')
         env:
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
         run: |
@@ -163,6 +237,7 @@ jobs:
 
       - name: Plan
         id: plan
+        if: ${{ !contains(inputs.test_args, '-Suites ') }}
         env:
           TEST_ARGS: ${{ inputs.test_args }}
         run: |
@@ -264,6 +339,9 @@ jobs:
                 'AUTOMATOES_DEFENDER_EXCLUDED=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
               }
             }
+            if (Get-Command git -ErrorAction SilentlyContinue) {
+              git config --global checkout.workers 0 2>$null
+            }
           } catch { }
 
       - uses: actions/checkout@v4
@@ -323,12 +401,10 @@ jobs:
           # Daily bucket (instead of 4-hour rotation) keeps total repo caches well under GitHub's
           # 10 GB cap so build.yml release/workspace caches are never evicted by sccache churn.
           $bucket = $now.ToString('yyyyMMdd')
-          $family = if ($env:SUITE -like 'rust-slow*') {
-            'rust-slow'
+          $family = if ($env:SUITE -like 'rust-slow*' -or $env:SUITE -like 'rust-engine*') {
+            'rust-engine'
           } elseif ($env:SUITE -like 'rust-window*') {
             'rust-window'
-          } elseif ($env:SUITE -like 'rust-engine*') {
-            'rust-engine'
           } elseif ($env:SUITE -eq 'rust-lint-window') {
             'rust-lint'
           } elseif ($env:SUITE -like 'rust-lint-shipped*') {
@@ -345,11 +421,7 @@ jobs:
           } else {
             $family
           }
-          $sccacheFamily = if ($family -eq 'rust-slow') {
-            'rust-engine'
-          } else {
-            $family
-          }
+          $sccacheFamily = $family
           $sccacheSaver = $sccacheFamily
           "week=$week" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "bucket=$bucket" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
@@ -358,8 +430,8 @@ jobs:
           "sccache_family=$sccacheFamily" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "sccache_saver=$sccacheSaver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
-      - name: Restore the Rust cache
-        id: rust-cache
+      - name: Restore the Rust base cache
+        id: rust-base-cache
         if: startsWith(matrix.suite, 'rust')
         uses: actions/cache/restore@v4
         with:
@@ -367,16 +439,27 @@ jobs:
             ~\.rustup\toolchains\1.*
             ~\.cargo\registry\index
             ~\.cargo\registry\cache
-            native\target
             native\text-reader\models
-          key: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          key: rust-base-v1-${{ runner.os }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
           restore-keys: |
-            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
-            rust-lint-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-base-v1-${{ runner.os }}-
+
+      - name: Restore the Rust cache
+        id: rust-cache
+        if: startsWith(matrix.suite, 'rust')
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            native\target
+          key: ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-
 
       - name: Verify or cleanly install Rust toolchain
         if: startsWith(matrix.suite, 'rust')
+        env:
+          RUST_BASE_HIT: ${{ steps.rust-base-cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = 'Continue'
           $toolchainLog = Join-Path $env:RUNNER_TEMP 'toolchain.log'
@@ -396,6 +479,33 @@ jobs:
             exit 1
           }
           $channel = $channelMatch.Groups[1].Value
+
+          if ($env:RUST_BASE_HIT -eq 'true') {
+            $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+            $tcRoot = Join-Path $rustupHome 'toolchains'
+            $exeSuffix = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix) { '' } else { '.exe' }
+            $requiredBins = @("rustc$exeSuffix", "cargo$exeSuffix", "cargo-clippy$exeSuffix", "clippy-driver$exeSuffix", "rustfmt$exeSuffix")
+            if (Test-Path -LiteralPath $tcRoot -PathType Container) {
+              $tcPattern = "^$([regex]::Escape($channel))(?:-[^\s]+)?$"
+              $tcDir = Get-ChildItem -LiteralPath $tcRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match $tcPattern } |
+                Select-Object -First 1
+              if ($tcDir) {
+                $binDir = Join-Path $tcDir.FullName 'bin'
+                $allReady = $true
+                foreach ($bin in $requiredBins) {
+                  $item = Get-Item -LiteralPath (Join-Path $binDir $bin) -ErrorAction SilentlyContinue
+                  if (-not $item -or $item.Length -le 0) { $allReady = $false; break }
+                }
+                if ($allReady) {
+                  Write-ToolchainNote "Reusing cached Rust toolchain $($tcDir.Name) (fast-path binary check passed)."
+                  if ($env:QUIET) { Write-Host 'Rust toolchain ready (output sealed).' }
+                  exit 0
+                }
+              }
+            }
+            Write-ToolchainNote "Fast-path check missed for Rust toolchain $channel on exact rust-base hit; running full verification."
+          }
 
           function Test-RustToolchainReady([string]$TargetChannel) {
             $installed = (& rustup toolchain list 2>>$toolchainLog | Out-String)
@@ -640,6 +750,7 @@ jobs:
           overwrite: ${{ github.run_attempt != '1' }}
           path: ${{ runner.temp }}/sealed/
           retention-days: 1
+          compression-level: 0
           if-no-files-found: ignore
 
       - name: Keep the test reports
@@ -670,32 +781,80 @@ jobs:
           "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           exit 0
 
-      - name: Save the Rust cache
-        if: always() && steps.rust-trim.outputs.save == 'true'
+      - name: Save the Rust base cache
+        id: rust-base-save
+        if: always() && startsWith(matrix.suite, 'rust') && steps.rust-base-cache.outputs.cache-hit != 'true' && steps.test.outcome == 'success' && matrix.suite == steps.rust-key.outputs.saver
         uses: actions/cache/save@v4
         with:
           path: |
             ~\.rustup\toolchains\1.*
             ~\.cargo\registry\index
             ~\.cargo\registry\cache
-            native\target
             native\text-reader\models
+          key: ${{ steps.rust-base-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded Rust base caches
+        if: always() && steps.rust-base-save.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: rust-base-v1-${{ runner.os }}-
+          KEEP_KEY: ${{ steps.rust-base-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+              $entries = @(($raw | ConvertFrom-Json).actions_caches)
+              if (@($entries | Where-Object { $_.key -eq $env:KEEP_KEY }).Count -gt 0) {
+                foreach ($old in @($entries | Where-Object { $_.key -ne $env:KEEP_KEY })) {
+                  & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+                }
+              }
+            }
+          } catch { }
+          exit 0
+
+      - name: Save the Rust cache
+        if: always() && steps.rust-trim.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            native\target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Prune superseded Rust deps caches
         if: always() && steps.rust-trim.outputs.save == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          PREFIX: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
+          FAMILY: ${{ steps.rust-key.outputs.family }}
+          PREFIX: ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-
+          LEGACY_PREFIX: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
+          LEGACY_SLOW_PREFIX: rust-slow-deps-${{ runner.os }}-
           KEEP_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
         run: |
           $ErrorActionPreference = 'Continue'
           try {
             $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
             if ($LASTEXITCODE -eq 0 -and $raw) {
-              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
-              foreach ($old in $entries) {
+              $currentEntries = @(($raw | ConvertFrom-Json).actions_caches)
+              if (@($currentEntries | Where-Object { $_.key -eq $env:KEEP_KEY }).Count -eq 0) {
+                exit 0
+              }
+              foreach ($old in @($currentEntries | Where-Object { $_.key -ne $env:KEEP_KEY })) {
                 & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+              }
+              $legacyPrefixes = @($env:LEGACY_PREFIX)
+              if ($env:FAMILY -eq 'rust-engine') {
+                $legacyPrefixes += $env:LEGACY_SLOW_PREFIX
+              }
+              foreach ($prefix in $legacyPrefixes) {
+                $legRaw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($prefix))&per_page=50" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $legRaw) {
+                  $legEntries = @(($legRaw | ConvertFrom-Json).actions_caches)
+                  foreach ($old in $legEntries) {
+                    & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+                  }
+                }
               }
             }
           } catch { }
@@ -866,6 +1025,7 @@ jobs:
           overwrite: ${{ github.run_attempt != '1' }}
           path: report/
           retention-days: 14
+          compression-level: 0
           if-no-files-found: ignore
 
       - name: Fail on a failed suite

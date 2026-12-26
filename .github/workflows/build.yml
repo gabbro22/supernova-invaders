@@ -555,6 +555,10 @@ jobs:
           }
 
       - uses: actions/checkout@v4
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: checkout.workers
+          GIT_CONFIG_VALUE_0: '0'
         with:
           repository: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
           token: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
@@ -566,6 +570,7 @@ jobs:
         id: rust-key
         env:
           TIER: ${{ matrix.tier }}
+          INPUT_LICENSE_ENFORCEMENT: ${{ inputs.license_enforcement || 'off' }}
         run: |
           $ErrorActionPreference = 'Continue'
           try {
@@ -587,6 +592,16 @@ jobs:
           "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           $cacheTier = if ($env:TIER -in @('stable', 'beta')) { 'free' } elseif ($env:TIER -in @('alpha', 'solanum', 'solanum-max')) { 'paid' } else { 'dev' }
           "cache_tier=$cacheTier" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          # Match tools/build-local-exe.ps1 so paid tiers always share enforced workspace caches with prebuild.yml.
+          $inputEnforcement = if ($env:INPUT_LICENSE_ENFORCEMENT) { $env:INPUT_LICENSE_ENFORCEMENT.Trim().ToLowerInvariant() } else { 'off' }
+          $licenseEnforcement = if ($env:TIER -in @('solanum', 'solanum-max')) {
+            'enforced'
+          } elseif ($inputEnforcement -in @('off', 'shadow', 'enforced')) {
+            $inputEnforcement
+          } else {
+            'off'
+          }
+          "license_enforcement=$licenseEnforcement" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       # Cache the pinned Rust toolchain, public crates.io index/src, public ONNX text models,
       # and ONLY scrubbed third-party compiled crates in native\target\release (mirroring
@@ -611,7 +626,8 @@ jobs:
       # Encrypted per-tier workspace library cache (AES-256-CBC + HMAC-SHA256 keyed with
       # SOURCE_TOKEN; stores zstd-compressed scrubbed deterministic library artifacts + the
       # prebuilt bundle-seal helper, never shipped EXEs, wrapper crates, or per-build keys).
-      # Keyed per matrix.tier and license_enforcement because library crates bake both at compile time.
+      # Keyed per matrix.tier and effective license_enforcement (paid tiers always resolve to
+      # enforced, matching tools/build-local-exe.ps1) because library crates bake both at compile time.
       - name: Restore encrypted workspace cache
         id: ws-cache
         if: env.QUIET == '1'
@@ -619,10 +635,10 @@ jobs:
         with:
           path: ${{ runner.temp }}/ws-cache
           # A fallback also supplies ws-sealer.exe. Keep its source and dependencies in every key.
-          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
+          key: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/*/build*.rs', 'native/*/src/**', 'native/window/assets/**', 'assets/*.ico', 'assets/webhook-sample.png', 'assets/themes/**', 'assets/logo/**', 'assets/fonts/**', 'assets/items/**', 'assets/units.json', 'site/assets/solanum-tomato.png') }}
           restore-keys: |
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
-            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
+            build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
 
       - name: Cache Inno Setup 6.7.0
         uses: actions/cache@v4
@@ -759,12 +775,18 @@ jobs:
           }
           $log = "$env:RUNNER_TEMP\build.log"
           $clock = [Diagnostics.Stopwatch]::StartNew()
-          if ($env:QUIET) {
-            & powershell @buildArgs *> $log
-          } else {
-            & powershell @buildArgs 2>&1 | Tee-Object -FilePath $log
+          $savedPsModulePath = $env:PSModulePath
+          try {
+            $env:PSModulePath = "$PSHOME\Modules"
+            if ($env:QUIET) {
+              & powershell @buildArgs *> $log
+            } else {
+              & powershell @buildArgs 2>&1 | Tee-Object -FilePath $log
+            }
+            $code = $LASTEXITCODE
+          } finally {
+            $env:PSModulePath = $savedPsModulePath
           }
-          $code = $LASTEXITCODE
           if ($code -eq 0 -and $directReleaseId) {
             $ErrorActionPreference = 'Stop'
             try {
@@ -976,7 +998,7 @@ jobs:
         if: steps.ws-pack.outputs.save == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          PREFIX: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ inputs.license_enforcement || 'off' }}-
+          PREFIX: build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-${{ steps.rust-key.outputs.license_enforcement }}-
           KEEP_KEY: ${{ steps.ws-cache.outputs.cache-primary-key }}
         run: |
           $ErrorActionPreference = 'Continue'
@@ -1053,4 +1075,5 @@ jobs:
           name: Automatoes-${{ matrix.tier }}-${{ github.sha }}
           path: dist/Automatoes*-Setup*.exe
           retention-days: 14
+          compression-level: 0
           if-no-files-found: error

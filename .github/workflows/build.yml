@@ -486,7 +486,7 @@ jobs:
           $setupName = [string]$info.setup
           $setupBase = [IO.Path]::GetFileNameWithoutExtension($setupName)
           $appVer = if ($info.tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { '1.0.0' }
-          $iconFile = if ($isPaid) { 'solanum-gold.ico' } elseif ($tier -eq 'alpha') { 'solanum-christmas.ico' } elseif ($tier -eq 'beta') { 'app-christmas.ico' } else { 'app.ico' }
+          $iconFile = if ($isPaid) { 'solanum-gold.ico' } elseif ($tier -eq 'alpha') { 'solanum-new-year.ico' } elseif ($tier -eq 'beta') { 'app-new-year.ico' } else { 'app.ico' }
           $enforcement = if ($isPaid) { 'enforced' } else { 'off' }
           $issPath = Join-Path $outDir 'installer\automatoes.iss'
           $distOut = Join-Path $work 'dist'

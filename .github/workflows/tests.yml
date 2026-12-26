@@ -81,8 +81,8 @@ jobs:
     runs-on: ${{ contains(inputs.test_args, '-Suites ') && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 10
     outputs:
-      suites: ${{ steps.plan-fast.outputs.suites || steps.plan.outputs.suites }}
-      args: ${{ steps.plan-fast.outputs.args || steps.plan.outputs.args }}
+      suites: ${{ steps.plan.outputs.suites }}
+      args: ${{ steps.plan.outputs.args }}
     env:
       AUTOMATOES_ALLOW_LOCAL: '1'
       AUTOMATOES_NO_ELEVATE: '1'
@@ -91,82 +91,8 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Mask and plan (fast)
-        id: plan-fast
-        if: contains(inputs.test_args, '-Suites ')
-        shell: bash
-        env:
-          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
-          TEST_ARGS: ${{ inputs.test_args }}
-        run: |
-          set -euo pipefail
-          node - <<'NODE'
-          const fs = require('fs');
-          if (process.env.QUIET === '1') {
-            const repo = String(process.env.SOURCE_REPO || '');
-            if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) {
-              console.error('Missing or invalid SOURCE_REPO secret on runner repo');
-              process.exit(1);
-            }
-            const [owner, slug] = repo.split('/', 2);
-            const tokens = [repo, slug];
-            if (owner !== process.env.GITHUB_REPOSITORY_OWNER) tokens.push(owner);
-            for (const token of tokens) {
-              console.log(`::add-mask::${token}`);
-              const lower = token.toLowerCase();
-              if (lower !== token) console.log(`::add-mask::${lower}`);
-            }
-            if (process.env.GITHUB_EVENT_NAME !== 'schedule') {
-              const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
-              const ref = String(ev?.inputs?.ref || '');
-              if (!/^[0-9a-f]{40}$/.test(ref)) {
-                throw new Error('Refused ref: runner mode requires a 40-character commit SHA');
-              }
-            }
-          }
-          const requested = String(process.env.TEST_ARGS || '').split(/\s+/).filter(Boolean);
-          let runArgs;
-          if (process.env.GITHUB_EVENT_NAME === 'pull_request') {
-            runArgs = ['-Changed'];
-          } else if (requested.length > 0) {
-            const bad = requested.filter((a) => !/^-?[A-Za-z][A-Za-z0-9_,-]*$/.test(a));
-            if (bad.length > 0) {
-              console.error(`Refused test_args: ${bad.join(' ')}`);
-              process.exit(1);
-            }
-            runArgs = requested;
-          } else {
-            runArgs = ['-NoCache'];
-          }
-          const jobArgs = [];
-          let planned = '';
-          for (let i = 0; i < runArgs.length; i++) {
-            if (runArgs[i].toLowerCase() === '-only') { i++; continue; }
-            if (runArgs[i].toLowerCase() === '-suites') {
-              if (i + 1 >= runArgs.length) {
-                console.error('Missing -Suites value');
-                process.exit(1);
-              }
-              planned = runArgs[++i];
-              continue;
-            }
-            jobArgs.push(runArgs[i]);
-          }
-          if (!planned) {
-            console.error('Missing -Suites value');
-            process.exit(1);
-          }
-          const suites = planned.split(',').filter(Boolean);
-          console.log(`Suites: ${suites.length ? suites.join(', ') : 'none'}`);
-          fs.appendFileSync(
-            process.env.GITHUB_OUTPUT,
-            `suites=${JSON.stringify(suites)}\nargs=${jobArgs.join(' ')}\n`,
-            'utf8',
-          );
-          NODE
-
       - name: Mask source repo and validate ref
-        if: env.QUIET == '1' && !contains(inputs.test_args, '-Suites ')
+        if: env.QUIET == '1'
         env:
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
         run: |
@@ -237,7 +163,6 @@ jobs:
 
       - name: Plan
         id: plan
-        if: ${{ !contains(inputs.test_args, '-Suites ') }}
         env:
           TEST_ARGS: ${{ inputs.test_args }}
         run: |
@@ -339,9 +264,6 @@ jobs:
                 'AUTOMATOES_DEFENDER_EXCLUDED=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
               }
             }
-            if (Get-Command git -ErrorAction SilentlyContinue) {
-              git config --global checkout.workers 0 2>$null
-            }
           } catch { }
 
       - uses: actions/checkout@v4
@@ -398,10 +320,15 @@ jobs:
         run: |
           $now = [DateTime]::UtcNow
           $week = "$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))"
-          $family = if ($env:SUITE -like 'rust-slow*' -or $env:SUITE -like 'rust-engine*') {
-            'rust-engine'
+          # Daily bucket (instead of 4-hour rotation) keeps total repo caches well under GitHub's
+          # 10 GB cap so build.yml release/workspace caches are never evicted by sccache churn.
+          $bucket = $now.ToString('yyyyMMdd')
+          $family = if ($env:SUITE -like 'rust-slow*') {
+            'rust-slow'
           } elseif ($env:SUITE -like 'rust-window*') {
             'rust-window'
+          } elseif ($env:SUITE -like 'rust-engine*') {
+            'rust-engine'
           } elseif ($env:SUITE -eq 'rust-lint-window') {
             'rust-lint'
           } elseif ($env:SUITE -like 'rust-lint-shipped*') {
@@ -418,9 +345,18 @@ jobs:
           } else {
             $family
           }
+          $sccacheFamily = if ($family -eq 'rust-slow') {
+            'rust-engine'
+          } else {
+            $family
+          }
+          $sccacheSaver = $sccacheFamily
           "week=$week" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "bucket=$bucket" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "family=$family" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "saver=$saver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "sccache_family=$sccacheFamily" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "sccache_saver=$sccacheSaver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       # Clippy, cargo check and rustfmt never link or start a Windows program, so the lint suites
       # check the Windows target from a Linux runner. The setup lives here and not in test.ps1
@@ -437,8 +373,8 @@ jobs:
           # Older branches only look for cargo.exe (Get-CargoPath in tools/rust_build.ps1).
           New-Item -ItemType SymbolicLink -Force -Path (Join-Path $cargoHome 'bin/cargo.exe') -Target (Join-Path $cargoHome 'bin/cargo') | Out-Null
 
-      - name: Restore the Rust base cache
-        id: rust-base-cache
+      - name: Restore the Rust cache
+        id: rust-cache
         if: startsWith(matrix.suite, 'rust') && runner.os == 'Windows'
         uses: actions/cache/restore@v4
         with:
@@ -446,27 +382,17 @@ jobs:
             ~\.rustup\toolchains\1.*
             ~\.cargo\registry\index
             ~\.cargo\registry\cache
-            native\text-reader\models
-          key: rust-base-v1-${{ runner.os }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
-          restore-keys: |
-            rust-base-v1-${{ runner.os }}-
-
-      - name: Restore the Rust cache
-        id: rust-cache
-        if: startsWith(matrix.suite, 'rust') && runner.os == 'Windows'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
             native\target
-          key: ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+            native\text-reader\models
+          key: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
           restore-keys: |
-            ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-
+            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
 
       # Linux needs forward slashes. The Windows paths stay as they are, because a cache is only found
-      # again under the exact paths it was saved with (scan.yml reads them too).
-      - name: Restore the Linux lint base cache
-        id: lint-base-cache
+      # again under the exact paths it was saved with (scan.yml reads it too).
+      - name: Restore the Linux lint cache
+        id: lint-cache
         if: startsWith(matrix.suite, 'rust-lint') && runner.os == 'Linux'
         uses: actions/cache/restore@v4
         with:
@@ -474,26 +400,14 @@ jobs:
             ~/.rustup/toolchains/1.*
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-          key: rust-base-v1-${{ runner.os }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
-          restore-keys: |
-            rust-base-v1-${{ runner.os }}-
-
-      - name: Restore the Linux lint cache
-        id: lint-cache
-        if: startsWith(matrix.suite, 'rust-lint') && runner.os == 'Linux'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
             native/target
-          key: ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          key: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
           restore-keys: |
-            ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-
+            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
 
       - name: Verify or cleanly install Rust toolchain
         if: startsWith(matrix.suite, 'rust')
-        env:
-          RUST_BASE_HIT: ${{ steps.rust-base-cache.outputs.cache-hit || steps.lint-base-cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = 'Continue'
           $toolchainLog = Join-Path $env:RUNNER_TEMP 'toolchain.log'
@@ -515,38 +429,6 @@ jobs:
           $channel = $channelMatch.Groups[1].Value
           $installArgs = @('toolchain', 'install', $channel, '--profile', 'minimal', '--component', 'clippy', '--component', 'rustfmt')
           if ($env:CARGO_BUILD_TARGET) { $installArgs += @('--target', $env:CARGO_BUILD_TARGET) }
-
-          if ($env:RUST_BASE_HIT -eq 'true') {
-            $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
-            $tcRoot = Join-Path $rustupHome 'toolchains'
-            $exeSuffix = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix) { '' } else { '.exe' }
-            $requiredBins = @("rustc$exeSuffix", "cargo$exeSuffix", "cargo-clippy$exeSuffix", "clippy-driver$exeSuffix", "rustfmt$exeSuffix")
-            if (Test-Path -LiteralPath $tcRoot -PathType Container) {
-              $tcPattern = "^$([regex]::Escape($channel))(?:-[^\s]+)?$"
-              $tcDir = Get-ChildItem -LiteralPath $tcRoot -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match $tcPattern } |
-                Select-Object -First 1
-              if ($tcDir) {
-                $binDir = Join-Path $tcDir.FullName 'bin'
-                $allReady = $true
-                foreach ($bin in $requiredBins) {
-                  $item = Get-Item -LiteralPath (Join-Path $binDir $bin) -ErrorAction SilentlyContinue
-                  if (-not $item -or $item.Length -le 0) { $allReady = $false; break }
-                }
-                if ($allReady -and $env:CARGO_BUILD_TARGET) {
-                  # Linting for Windows from Linux also needs the Windows standard library.
-                  $targetLib = Join-Path $tcDir.FullName "lib/rustlib/$env:CARGO_BUILD_TARGET/lib"
-                  $allReady = @(Get-ChildItem -LiteralPath $targetLib -Filter 'libcore-*.rlib' -File -ErrorAction SilentlyContinue).Count -gt 0
-                }
-                if ($allReady) {
-                  Write-ToolchainNote "Reusing cached Rust toolchain $($tcDir.Name) (fast-path binary check passed)."
-                  if ($env:QUIET) { Write-Host 'Rust toolchain ready (output sealed).' }
-                  exit 0
-                }
-              }
-            }
-            Write-ToolchainNote "Fast-path check missed for Rust toolchain $channel on exact rust-base hit; running full verification."
-          }
 
           function Test-RustToolchainReady([string]$TargetChannel) {
             $installed = (& rustup toolchain list 2>>$toolchainLog | Out-String)
@@ -643,6 +525,42 @@ jobs:
           if ($env:QUIET) { Write-Host 'Rust toolchain cleanly installed and verified (output sealed).' }
           exit 0
 
+      - name: Set up sccache
+        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Restore sccache
+        id: sccache-cache
+        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: rust-sccache-v3-${{ steps.rust-key.outputs.sccache_family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ steps.rust-key.outputs.bucket }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          restore-keys: |
+            rust-sccache-v3-${{ steps.rust-key.outputs.sccache_family }}-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-rust-engine-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-rust-window-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-sccache-v3-rust-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+
+      - name: Enable sccache
+        if: startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint')
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            $sccacheDir = Join-Path $env:RUNNER_TEMP 'sccache'
+            New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
+            $env:SCCACHE_DIR = $sccacheDir
+            $env:SCCACHE_CACHE_SIZE = '750M'
+            # Start the sccache server outside test_job.psm1's job object so it persists across
+            # cargo invocations and reports real hit-rate stats at the end of the job.
+            sccache --start-server *> $null
+            "RUSTC_WRAPPER=sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+            "SCCACHE_DIR=$sccacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+            "SCCACHE_CACHE_SIZE=750M" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+            "AUTOMATOES_DETERMINISTIC_TEST_BUILD=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          }
+
       - name: Cache bridge npm dependencies
         if: matrix.suite == 'bridge'
         uses: actions/cache@v4
@@ -717,10 +635,6 @@ jobs:
           $summaryDir = Join-Path $env:RUNNER_TEMP 'summary'
           New-Item -ItemType Directory -Force -Path $summaryDir | Out-Null
           [IO.File]::WriteAllLines((Join-Path $summaryDir "$env:SUITE.txt"), [string[]]$lines)
-          # test.ps1 leaves this file once every third-party crate is built.
-          if (Test-Path (Join-Path $env:RUNNER_TEMP 'rust-dependencies-built')) {
-            "all_crates=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-          }
           exit $code
 
       - name: Keep the suite lines
@@ -763,8 +677,8 @@ jobs:
           overwrite: ${{ github.run_attempt != '1' }}
           path: ${{ runner.temp }}/sealed/
           retention-days: 1
-          compression-level: 0
           if-no-files-found: ignore
+          compression-level: 0
 
       - name: Keep the test reports
         if: always() && env.QUIET != '1'
@@ -795,57 +709,16 @@ jobs:
           "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           exit 0
 
-      - name: Save the Rust base cache
-        id: rust-base-save
-        if: always() && startsWith(matrix.suite, 'rust') && runner.os == 'Windows' && steps.rust-base-cache.outputs.cache-hit != 'true' && steps.test.outcome == 'success' && matrix.suite == steps.rust-key.outputs.saver
+      - name: Save the Rust cache
+        if: always() && steps.rust-trim.outputs.save == 'true' && runner.os == 'Windows'
         uses: actions/cache/save@v4
         with:
           path: |
             ~\.rustup\toolchains\1.*
             ~\.cargo\registry\index
             ~\.cargo\registry\cache
-            native\text-reader\models
-          key: ${{ steps.rust-base-cache.outputs.cache-primary-key }}
-
-      # Only a lint of every crate downloads them all, and a key is never overwritten.
-      - name: Save the Linux lint base cache
-        id: lint-base-save
-        if: always() && startsWith(matrix.suite, 'rust-lint') && runner.os == 'Linux' && steps.lint-base-cache.outputs.cache-hit != 'true' && steps.test.outcome == 'success' && steps.test.outputs.all_crates == 'true' && (matrix.suite == steps.rust-key.outputs.saver || matrix.suite == 'rust-lint')
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.rustup/toolchains/1.*
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: ${{ steps.lint-base-cache.outputs.cache-primary-key }}
-
-      - name: Prune superseded Rust base caches
-        if: always() && (steps.rust-base-save.outcome == 'success' || steps.lint-base-save.outcome == 'success')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREFIX: rust-base-v1-${{ runner.os }}-
-          KEEP_KEY: ${{ steps.rust-base-cache.outputs.cache-primary-key || steps.lint-base-cache.outputs.cache-primary-key }}
-        run: |
-          $ErrorActionPreference = 'Continue'
-          try {
-            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $raw) {
-              $entries = @(($raw | ConvertFrom-Json).actions_caches)
-              if (@($entries | Where-Object { $_.key -eq $env:KEEP_KEY }).Count -gt 0) {
-                foreach ($old in @($entries | Where-Object { $_.key -ne $env:KEEP_KEY })) {
-                  & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
-                }
-              }
-            }
-          } catch { }
-          exit 0
-
-      - name: Save the Rust cache
-        if: always() && steps.rust-trim.outputs.save == 'true' && runner.os == 'Windows'
-        uses: actions/cache/save@v4
-        with:
-          path: |
             native\target
+            native\text-reader\models
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Save the Linux lint cache
@@ -853,6 +726,9 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: |
+            ~/.rustup/toolchains/1.*
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             native/target
           key: ${{ steps.lint-cache.outputs.cache-primary-key }}
 
@@ -860,41 +736,53 @@ jobs:
         if: always() && steps.rust-trim.outputs.save == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          FAMILY: ${{ steps.rust-key.outputs.family }}
-          PREFIX: ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-
-          LEGACY_PREFIX: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
-          LEGACY_SLOW_PREFIX: rust-slow-deps-${{ runner.os }}-
-          LEGACY_SCCACHE_PREFIX: rust-sccache-v3-${{ steps.rust-key.outputs.family }}-${{ runner.os }}-
-          LEGACY_SCCACHE_SLOW_PREFIX: rust-sccache-v3-rust-slow-
+          PREFIX: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
           KEEP_KEY: ${{ steps.rust-cache.outputs.cache-primary-key || steps.lint-cache.outputs.cache-primary-key }}
         run: |
           $ErrorActionPreference = 'Continue'
           try {
             $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($env:PREFIX))&per_page=50" 2>$null
             if ($LASTEXITCODE -eq 0 -and $raw) {
-              $currentEntries = @(($raw | ConvertFrom-Json).actions_caches)
-              if (@($currentEntries | Where-Object { $_.key -eq $env:KEEP_KEY }).Count -eq 0) {
-                exit 0
-              }
-              foreach ($old in @($currentEntries | Where-Object { $_.key -ne $env:KEEP_KEY })) {
+              $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+              foreach ($old in $entries) {
                 & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
-              }
-              $legacyPrefixes = @($env:LEGACY_PREFIX, $env:LEGACY_SCCACHE_PREFIX)
-              if ($env:FAMILY -eq 'rust-engine') {
-                $legacyPrefixes += $env:LEGACY_SLOW_PREFIX
-                $legacyPrefixes += $env:LEGACY_SCCACHE_SLOW_PREFIX
-              }
-              foreach ($prefix in $legacyPrefixes) {
-                $legRaw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($prefix))&per_page=50" 2>$null
-                if ($LASTEXITCODE -eq 0 -and $legRaw) {
-                  $legEntries = @(($legRaw | ConvertFrom-Json).actions_caches)
-                  foreach ($old in $legEntries) {
-                    & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
-                  }
-                }
               }
             }
           } catch { }
+          exit 0
+
+      - name: Save sccache
+        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.sccache_saver
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded sccache entries
+        if: always() && startsWith(matrix.suite, 'rust') && !startsWith(matrix.suite, 'rust-lint') && steps.sccache-cache.outputs.cache-hit != 'true' && matrix.suite == steps.rust-key.outputs.sccache_saver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCCACHE_FAMILY: ${{ steps.rust-key.outputs.sccache_family }}
+          PREFIX: rust-sccache-v3-${{ steps.rust-key.outputs.sccache_family }}-${{ runner.os }}-
+          LEGACY_PREFIX: rust-sccache-v3-rust-slow-
+          KEEP_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $prefixes = @($env:PREFIX)
+          if ($env:SCCACHE_FAMILY -eq 'rust-engine') {
+            $prefixes += $env:LEGACY_PREFIX
+          }
+          foreach ($prefix in $prefixes) {
+            try {
+              $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?key=$([uri]::EscapeDataString($prefix))&per_page=50" 2>$null
+              if ($LASTEXITCODE -eq 0 -and $raw) {
+                $entries = @(($raw | ConvertFrom-Json).actions_caches | Where-Object { $_.key -ne $env:KEEP_KEY })
+                foreach ($old in $entries) {
+                  & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+                }
+              }
+            } catch { }
+          }
           exit 0
 
   report:

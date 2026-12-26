@@ -1,4 +1,4 @@
-# Tests on GitHub's runners, so no test run uses the user's PC. One file, three modes:
+# Tests on GitHub's Windows runners, so no test run uses the user's PC. One file, three modes:
 #
 # - Inline (no repo variables set, the repo is public): the test job runs right here.
 # - Private source (variable TEST_RUNNER_REPO set): no job runs here, so no PR check needs the
@@ -209,7 +209,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.plan.outputs.suites) }}
-    runs-on: ${{ (matrix.suite == 'site' || matrix.suite == 'share' || ((matrix.suite == 'bridge' || matrix.suite == 'vault' || startsWith(matrix.suite, 'rust-lint')) && (github.event_name == 'schedule' || contains(needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
+    runs-on: ${{ (matrix.suite == 'site' || matrix.suite == 'share' || ((matrix.suite == 'bridge' || matrix.suite == 'vault') && (github.event_name == 'schedule' || contains(needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 120
     env:
       # One suite per runner: nothing else runs here.
@@ -358,24 +358,9 @@ jobs:
           "sccache_family=$sccacheFamily" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           "sccache_saver=$sccacheSaver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
-      # Clippy, cargo check and rustfmt never link or start a Windows program, so the lint suites
-      # check the Windows target from a Linux runner. The setup lives here and not in test.ps1
-      # because this file always comes from main, and it also lints branches older than itself.
-      - name: Point Cargo at Windows from Linux
-        if: runner.os == 'Linux' && startsWith(matrix.suite, 'rust-lint')
-        run: |
-          "CARGO_BUILD_TARGET=x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
-          # libz-sys is the only crate that compiles C for Windows. Nothing here links, so Cargo skips
-          # its build script and needs no Windows SDK. The Windows test suites still build it.
-          $cargoHome = Join-Path $HOME '.cargo'
-          @('', '[target.x86_64-pc-windows-msvc.z]', 'rustc-link-lib = ["z"]') |
-            Out-File -FilePath (Join-Path $cargoHome 'config.toml') -Append -Encoding utf8
-          # Older branches only look for cargo.exe (Get-CargoPath in tools/rust_build.ps1).
-          New-Item -ItemType SymbolicLink -Force -Path (Join-Path $cargoHome 'bin/cargo.exe') -Target (Join-Path $cargoHome 'bin/cargo') | Out-Null
-
       - name: Restore the Rust cache
         id: rust-cache
-        if: startsWith(matrix.suite, 'rust') && runner.os == 'Windows'
+        if: startsWith(matrix.suite, 'rust')
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -388,23 +373,7 @@ jobs:
           restore-keys: |
             ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
             ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
-
-      # Linux needs forward slashes. The Windows paths stay as they are, because a cache is only found
-      # again under the exact paths it was saved with (scan.yml reads it too).
-      - name: Restore the Linux lint cache
-        id: lint-cache
-        if: startsWith(matrix.suite, 'rust-lint') && runner.os == 'Linux'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.rustup/toolchains/1.*
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            native/target
-          key: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
-          restore-keys: |
-            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
+            rust-lint-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
 
       - name: Verify or cleanly install Rust toolchain
         if: startsWith(matrix.suite, 'rust')
@@ -419,7 +388,7 @@ jobs:
             & $Exe @ToolArgs *>> $toolchainLog
             return $LASTEXITCODE
           }
-          $toml = Get-Content -LiteralPath 'native/rust-toolchain.toml' -Raw
+          $toml = Get-Content -LiteralPath 'native\rust-toolchain.toml' -Raw
           $channelMatch = [regex]::Match($toml, '(?m)^\s*channel\s*=\s*"([^"]+)"')
           if (-not $channelMatch.Success) {
             Write-ToolchainNote 'Could not read channel from native\rust-toolchain.toml.'
@@ -427,8 +396,6 @@ jobs:
             exit 1
           }
           $channel = $channelMatch.Groups[1].Value
-          $installArgs = @('toolchain', 'install', $channel, '--profile', 'minimal', '--component', 'clippy', '--component', 'rustfmt')
-          if ($env:CARGO_BUILD_TARGET) { $installArgs += @('--target', $env:CARGO_BUILD_TARGET) }
 
           function Test-RustToolchainReady([string]$TargetChannel) {
             $installed = (& rustup toolchain list 2>>$toolchainLog | Out-String)
@@ -438,10 +405,6 @@ jobs:
             $components = (& rustup component list --installed --toolchain $TargetChannel 2>>$toolchainLog | Out-String)
             if ($LASTEXITCODE -ne 0 -or $components -notmatch '(?m)^clippy\b' -or $components -notmatch '(?m)^rustfmt\b') {
               return $false
-            }
-            if ($env:CARGO_BUILD_TARGET) {
-              $targets = @(& rustup target list --installed --toolchain $TargetChannel 2>>$toolchainLog)
-              if ($LASTEXITCODE -ne 0 -or $targets -notcontains $env:CARGO_BUILD_TARGET) { return $false }
             }
             foreach ($check in @(
               @('rustc', '--version'),
@@ -464,7 +427,7 @@ jobs:
             exit 0
           }
           Write-ToolchainNote "Rust toolchain $channel is incomplete or broken after cache restore; installing."
-          $firstInstallExit = Invoke-Logged 'rustup' $installArgs
+          $firstInstallExit = Invoke-Logged 'rustup' @('toolchain', 'install', $channel, '--profile', 'minimal', '--component', 'clippy', '--component', 'rustfmt')
           if ($firstInstallExit -eq 0 -and (Test-RustToolchainReady $channel)) {
             Write-ToolchainNote "Verified Rust toolchain $channel after install."
             if ($env:QUIET) { Write-Host 'Rust toolchain installed and verified (output sealed).' }
@@ -488,7 +451,7 @@ jobs:
           foreach ($name in $exactNames) {
             [void](Invoke-Logged 'rustup' @('toolchain', 'uninstall', $name))
           }
-          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
           $tcRoot = Join-Path $rustupHome 'toolchains'
           if (Test-Path -LiteralPath $tcRoot -PathType Container) {
             $tcRootFull = [IO.Path]::GetFullPath($tcRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
@@ -510,7 +473,7 @@ jobs:
               }
             }
           }
-          $retryInstallExit = Invoke-Logged 'rustup' $installArgs
+          $retryInstallExit = Invoke-Logged 'rustup' @('toolchain', 'install', $channel, '--profile', 'minimal', '--component', 'clippy', '--component', 'rustfmt')
           if ($retryInstallExit -ne 0) {
             Write-ToolchainNote "Clean install of Rust toolchain $channel failed (exit $retryInstallExit)."
             if ($env:QUIET) { Write-Host "Rust toolchain install failed (exit $retryInstallExit; output sealed)." }
@@ -678,6 +641,7 @@ jobs:
           path: ${{ runner.temp }}/sealed/
           retention-days: 1
           if-no-files-found: ignore
+          compression-level: 0
 
       - name: Keep the test reports
         if: always() && env.QUIET != '1'
@@ -694,13 +658,12 @@ jobs:
 
       - name: Keep only third-party crates for the Rust cache
         id: rust-trim
-        # rust-lint leads the lint job of a PR run, and rust-lint-window that of a full run.
-        if: always() && startsWith(matrix.suite, 'rust') && (matrix.suite == steps.rust-key.outputs.saver || matrix.suite == 'rust-lint') && steps.rust-cache.outputs.cache-hit != 'true' && steps.lint-cache.outputs.cache-hit != 'true'
+        if: always() && startsWith(matrix.suite, 'rust') && matrix.suite == steps.rust-key.outputs.saver && steps.rust-cache.outputs.cache-hit != 'true'
         run: |
           $ErrorActionPreference = 'Continue'
           # test.ps1 leaves this file once every third-party crate is built. Without it the cache
           # would be kept half filled, and a cache is never replaced under the same key.
-          if (-not (Test-Path "$env:RUNNER_TEMP/rust-dependencies-built")) { exit 0 }
+          if (-not (Test-Path "$env:RUNNER_TEMP\rust-dependencies-built")) { exit 0 }
           Set-Location native
           $packages = @((cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { $_.name })
           cargo clean --locked @($packages | ForEach-Object { '-p'; $_ }) *> $null
@@ -709,7 +672,7 @@ jobs:
           exit 0
 
       - name: Save the Rust cache
-        if: always() && steps.rust-trim.outputs.save == 'true' && runner.os == 'Windows'
+        if: always() && steps.rust-trim.outputs.save == 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -720,23 +683,12 @@ jobs:
             native\text-reader\models
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
-      - name: Save the Linux lint cache
-        if: always() && steps.rust-trim.outputs.save == 'true' && runner.os == 'Linux'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.rustup/toolchains/1.*
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            native/target
-          key: ${{ steps.lint-cache.outputs.cache-primary-key }}
-
       - name: Prune superseded Rust deps caches
         if: always() && steps.rust-trim.outputs.save == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PREFIX: ${{ steps.rust-key.outputs.family }}-deps-${{ runner.os }}-
-          KEEP_KEY: ${{ steps.rust-cache.outputs.cache-primary-key || steps.lint-cache.outputs.cache-primary-key }}
+          KEEP_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
         run: |
           $ErrorActionPreference = 'Continue'
           try {
@@ -906,7 +858,7 @@ jobs:
           gh pr comment $env:PR --repo $env:REPO --body-file $file
 
       # One artifact per run: summary.txt plus each suite's report (sealed in runner mode), which
-      # tools\test_cloud.ps1 downloads.
+      # tools\test_cloud.ps1 downloads. Quoted '0'/'6' because numeric 0 is falsy in && ||.
       - name: Keep the test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -916,6 +868,7 @@ jobs:
           path: report/
           retention-days: 14
           if-no-files-found: ignore
+          compression-level: ${{ vars.TEST_SOURCE_REPO != '' && '0' || '6' }}
 
       - name: Fail on a failed suite
         if: always() && steps.summary.outputs.ok != 'true'

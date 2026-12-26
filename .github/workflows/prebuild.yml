@@ -279,6 +279,7 @@ jobs:
         id: rust-key
         env:
           TIER: ${{ matrix.tier }}
+          TIERS: ${{ needs.plan.outputs.tiers }}
         run: |
           $ErrorActionPreference = 'Continue'
           try {
@@ -298,8 +299,16 @@ jobs:
           } catch { }
           $now = [DateTime]::UtcNow
           "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-          $cacheTier = if ($env:TIER -in @('stable', 'beta')) { 'free' } elseif ($env:TIER -in @('alpha', 'solanum', 'solanum-max')) { 'paid' } else { 'dev' }
+          # The first requested tier in each family saves its dependencies, including on partial runs.
+          function Get-CacheTier($Tier) {
+            if ($Tier -in @('stable', 'beta')) { return 'free' }
+            if ($Tier -in @('alpha', 'solanum', 'solanum-max')) { return 'paid' }
+            return 'dev'
+          }
+          $cacheTier = Get-CacheTier $env:TIER
+          $saver = ($env:TIERS | ConvertFrom-Json) | Where-Object { (Get-CacheTier $_) -eq $cacheTier } | Select-Object -First 1
           "cache_tier=$cacheTier" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "cache_saver=$(($env:TIER -eq $saver).ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Restore the Rust cache
         id: rust-cache
@@ -327,6 +336,12 @@ jobs:
           restore-keys: |
             build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-${{ steps.rust-key.outputs.week }}-
             build-ws-v3-${{ runner.os }}-${{ matrix.tier }}-off-sealer-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml', 'native/bundle-seal/build*.rs', 'native/bundle-seal/src/**') }}-
+
+      - name: Cache Inno Setup 6.7.0
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files (x86)\Inno Setup 6
+          key: innosetup-6.7.0-${{ runner.os }}
 
       - name: Unpack encrypted workspace cache and sync mtimes
         env:
@@ -496,7 +511,7 @@ jobs:
           Copy-Item -LiteralPath $recordPath -Destination (Join-Path $bundleDir 'build-record.json') -Force
           Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $bundleDir 'manifest.txt') -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'tools\installer') -Destination (Join-Path $bundleDir 'installer') -Recurse -Force
-          $iconFile = if ($isPaid) { 'solanum-gold.ico' } elseif ($env:TIER -eq 'alpha') { 'solanum-christmas.ico' } elseif ($env:TIER -eq 'beta') { 'app-christmas.ico' } else { 'app.ico' }
+          $iconFile = if ($isPaid) { 'solanum-gold.ico' } elseif ($env:TIER -eq 'alpha') { 'solanum-new-year.ico' } elseif ($env:TIER -eq 'beta') { 'app-new-year.ico' } else { 'app.ico' }
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "assets\$iconFile") -Destination (Join-Path $bundleDir $iconFile) -Force
           ConvertTo-Json -InputObject $info -Depth 3 | Set-Content -LiteralPath (Join-Path $bundleDir 'prebuild-info.json') -Encoding utf8
 
@@ -508,7 +523,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tar failed packing prebuild bundle ($LASTEXITCODE)" }
           Protect-WorkspaceCache -InFile $bundleTar -OutFile (Join-Path $bundleOutDir "prebuild-$($env:TIER).enc") -Secret $env:AUTOMATOES_WS_CACHE_SECRET
 
-          # Seal tiny ~2.5 KB metadata for Tim's PC (manifest.txt + build-record.json + prebuild-info.json).
+          # Seal tiny ~2.5 KB metadata for the user's PC (manifest.txt + build-record.json + prebuild-info.json).
           $metaStage = Join-Path $env:RUNNER_TEMP 'prebuild-meta-stage'
           $metaOutDir = Join-Path $env:RUNNER_TEMP 'prebuild-meta-artifact'
           New-Item -ItemType Directory -Force -Path $metaStage, $metaOutDir | Out-Null
@@ -555,57 +570,9 @@ jobs:
           AUTOMATOES_WS_CACHE_SECRET: ${{ secrets.SOURCE_TOKEN }}
         run: |
           $ErrorActionPreference = 'Continue'
-          $sealer = "$env:AUTOMATOES_BUNDLE_SEAL_EXE"
-          if (-not $sealer -or -not (Test-Path -LiteralPath $sealer -PathType Leaf)) { exit 0 }
-          try {
-            . .\tools\rust_build.ps1
-            . .\tools\test_seal.ps1
-            $native = Join-Path $env:GITHUB_WORKSPACE 'native'
-            Clear-ShippingRustSensitiveArtifacts -Native $native
-            $relDir = Join-Path $native 'target\release'
-            $libCrates = @('automatoes','build-support','build_support','win-support','win_support','engine','window','session-helper','session_helper','session-shell','session_shell','session-client','session_client','screen-check','screen_check','text-reader','text_reader','software-raster','software_raster','sandbox')
-            $dirPattern = '^(' + (($libCrates | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(-|$)'
-            $filePattern = '^(lib)?(' + (($libCrates | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')[-.]'
-            $relPaths = New-Object 'System.Collections.Generic.List[string]'
-            foreach ($metaDirName in @('build', '.fingerprint')) {
-              $metaDir = Join-Path $relDir $metaDirName
-              if (-not (Test-Path -LiteralPath $metaDir -PathType Container)) { continue }
-              foreach ($entry in @(Get-ChildItem -LiteralPath $metaDir -Directory -ErrorAction SilentlyContinue)) {
-                if ($entry.Name -imatch $dirPattern) { $relPaths.Add("$metaDirName/$($entry.Name)") }
-              }
-            }
-            $depsDir = Join-Path $relDir 'deps'
-            if (Test-Path -LiteralPath $depsDir -PathType Container) {
-              foreach ($file in @(Get-ChildItem -LiteralPath $depsDir -File -ErrorAction SilentlyContinue)) {
-                if ($file.Name -imatch $filePattern -and $file.Extension -notin @('.exe', '.pdb')) { $relPaths.Add("deps/$($file.Name)") }
-              }
-            }
-            if ($relPaths.Count -eq 0) { exit 0 }
-            $wsDir = Join-Path $env:RUNNER_TEMP 'ws-cache'
-            if (Test-Path -LiteralPath $wsDir) { Remove-Item -LiteralPath $wsDir -Recurse -Force -ErrorAction SilentlyContinue }
-            New-Item -ItemType Directory -Path $wsDir -Force | Out-Null
-            $listFile = Join-Path $env:RUNNER_TEMP 'ws-files.txt'
-            $tarFile = Join-Path $env:RUNNER_TEMP 'ws-cache.tar'
-            $encFile = Join-Path $wsDir 'ws-cache.enc'
-            $mtimesFile = Join-Path $relDir 'ws-mtimes.json'
-            $packedSealer = Join-Path $relDir 'ws-sealer.exe'
-            try {
-              & $sealer save-mtimes --repo-root $env:GITHUB_WORKSPACE --manifest $mtimesFile *> $null
-              if ($LASTEXITCODE -ne 0) { exit 0 }
-              Copy-Item -LiteralPath $sealer -Destination $packedSealer -Force
-              $relPaths.Add('ws-mtimes.json')
-              $relPaths.Add('ws-sealer.exe')
-              [IO.File]::WriteAllLines($listFile, $relPaths, [Text.UTF8Encoding]::new($false))
-              & tar.exe --zstd -cf $tarFile -C $relDir -T $listFile *> $null
-              if ($LASTEXITCODE -ne 0) { exit 0 }
-              Protect-WorkspaceCache -InFile $tarFile -OutFile $encFile -Secret $env:AUTOMATOES_WS_CACHE_SECRET
-              'save=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
-            } finally {
-              foreach ($tmp in @($listFile, $tarFile, $mtimesFile, $packedSealer)) {
-                if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-              }
-            }
-          } catch { }
+          . .\tools\rust_build.ps1
+          . .\tools\test_seal.ps1
+          $null = Invoke-ShippingWorkspaceCachePack -Quiet
           exit 0
 
       - name: Save encrypted workspace cache
@@ -632,6 +599,85 @@ jobs:
               }
             }
           } catch { }
+          exit 0
+
+      # Save the encrypted workspace first. The public cache must contain only dependencies.
+      - name: Scrub workspace crates from Rust cache
+        id: rust-trim
+        if: steps.build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' && steps.rust-key.outputs.cache_saver == 'true'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          . .\tools\rust_build.ps1
+          $native = Join-Path $env:GITHUB_WORKSPACE 'native'
+          try {
+            Clear-ShippingRustWorkspaceArtifacts -Native $native
+            Push-Location $native
+            try {
+              $packages = @((cargo metadata --no-deps --offline --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { $_.name })
+              if ($packages.Count -gt 0) {
+                cargo clean --release --locked @($packages | ForEach-Object { '-p'; $_ }) *> $null
+              }
+            } finally {
+              Pop-Location
+            }
+            Clear-ShippingRustWorkspaceArtifacts -Native $native
+            $relDir = Join-Path $native 'target\release'
+            if (Test-Path -LiteralPath $relDir -PathType Container) {
+              Get-ChildItem -LiteralPath $relDir -Recurse -Filter '*.pdb' -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+            }
+            $problems = @(Get-ShippingRustCacheProblems -Native $native)
+            if ($problems.Count -gt 0) {
+              if ($env:QUIET) {
+                Write-Host "rust cache scrub refused ($($problems.Count) residual item(s))"
+              } else {
+                Write-Host "rust cache scrub refused: $($problems -join '; ')"
+              }
+              exit 0
+            }
+            "save=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            Write-Host 'rust cache scrub: clean (third-party crates only)'
+          } catch {
+            Write-Host 'rust cache scrub failed; skipping cache save'
+          }
+          exit 0
+
+      - name: Save the Rust cache
+        if: steps.rust-trim.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~\.rustup\toolchains\1.*
+            ~\.cargo\registry\index
+            ~\.cargo\registry\src
+            native\text-reader\models
+            native\target\release
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+      - name: Prune superseded Rust caches
+        if: steps.rust-trim.outputs.save == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: build-release-v4-${{ runner.os }}-${{ steps.rust-key.outputs.cache_tier }}-
+          KEEP_KEY: ${{ steps.rust-cache.outputs.cache-primary-key }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            # A cache upload can warn without failing the step. Keep the fallback until its replacement exists.
+            $query = "key=$([uri]::EscapeDataString($env:PREFIX))&ref=$([uri]::EscapeDataString($env:GITHUB_REF))"
+            $raw = & gh api "repos/$env:GITHUB_REPOSITORY/actions/caches?$query" --paginate --slurp 2>$null
+            if ($LASTEXITCODE -ne 0) { throw 'Cache lookup failed' }
+            $entries = @(foreach ($page in ($raw | ConvertFrom-Json)) { $page.actions_caches })
+            $current = $entries | Where-Object { $_.key -eq $env:KEEP_KEY } | Select-Object -First 1
+            if ($current) {
+              foreach ($old in $entries) {
+                if ($old.key -ne $env:KEEP_KEY -and $old.created_at -lt $current.created_at) {
+                  & gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/actions/caches/$($old.id)" *> $null
+                  if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not remove a superseded Rust cache' }
+                }
+              }
+            }
+          } catch { Write-Warning 'Rust cache cleanup skipped' }
           exit 0
 
   index:

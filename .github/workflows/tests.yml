@@ -641,6 +641,7 @@ jobs:
           path: ${{ runner.temp }}/sealed/
           retention-days: 1
           if-no-files-found: ignore
+          compression-level: 0
 
       - name: Keep the test reports
         if: always() && env.QUIET != '1'
@@ -857,7 +858,7 @@ jobs:
           gh pr comment $env:PR --repo $env:REPO --body-file $file
 
       # One artifact per run: summary.txt plus each suite's report (sealed in runner mode), which
-      # tools\test_cloud.ps1 downloads.
+      # tools\test_cloud.ps1 downloads. Quoted '0'/'6' because numeric 0 is falsy in && ||.
       - name: Keep the test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -867,6 +868,7 @@ jobs:
           path: report/
           retention-days: 14
           if-no-files-found: ignore
+          compression-level: ${{ vars.TEST_SOURCE_REPO != '' && '0' || '6' }}
 
       - name: Fail on a failed suite
         if: always() && steps.summary.outputs.ok != 'true'

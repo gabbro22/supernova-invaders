@@ -1,15 +1,17 @@
-# Every check of the repo, on GitHub; tests never run on a developer's PC. One file, three modes:
+# Every check of Kosmion, on GitHub; tests never run on a developer's PC. One file, three modes:
 #
-# - Inline (neither variable below set): this repo runs its jobs on pushes, pull requests and
-#   tools\test.ps1 runs.
-# - Private source (variable PARA_RUNNER_REPO set here): no job runs here, because a private repo
-#   needs paid Actions minutes. tools\test.ps1 keeps a copy of this file as paramythion.yml in the
-#   public runner repo and starts each run there.
-# - Runner (variable PARA_SOURCE_REPO set, in the public runner repo): checks out the private
-#   source with the read-only deploy key in secret PARA_DEPLOY_KEY, prints only PASS and FAIL
-#   lines, and uploads each job's logs sealed with the public key in variable PARA_LOG_PUBLIC_KEY
-#   (tools/seal.ps1). Only workflow_dispatch runs there. Never add pull_request_target to this
-#   file: it would hand the secrets to fork pull requests.
+# - Inline (neither runner nor source variable set): this repo runs its jobs on pushes, pull
+#   requests and tools\test.ps1 runs.
+# - Private source (variable KOSMION_RUNNER_REPO or legacy PARA_RUNNER_REPO set here): no job runs
+#   here, because a private repo needs paid Actions minutes. tools\test.ps1 keeps a copy of this
+#   file as kosmion.yml (or paramythion.yml for a legacy runner) in the public runner repo and
+#   starts each run there.
+# - Runner (variable KOSMION_SOURCE_REPO or legacy PARA_SOURCE_REPO set, in the public runner
+#   repo): checks out the private source with the read-only deploy key in secret KOSMION_DEPLOY_KEY
+#   (or PARA_DEPLOY_KEY), prints only PASS and FAIL lines, and uploads each job's logs sealed with
+#   the public key in variable KOSMION_LOG_PUBLIC_KEY (or PARA_LOG_PUBLIC_KEY) via tools/seal.ps1.
+#   Only workflow_dispatch runs there. Never add pull_request_target to this file: it would hand
+#   the secrets to fork pull requests.
 #
 # tools/setup-test-runner.ps1 sets the runner up; tools/ci.sh holds each job's checks.
 name: tests
@@ -39,23 +41,25 @@ permissions:
   contents: read
 
 env:
-  QUIET: ${{ vars.PARA_SOURCE_REPO != '' && '1' || '' }}
+  QUIET: ${{ (vars.KOSMION_SOURCE_REPO != '' || vars.PARA_SOURCE_REPO != '') && '1' || '' }}
   LOGS: ${{ github.workspace }}/../logs
 
 jobs:
   rust:
     name: rust
     if: >-
-      ((vars.PARA_SOURCE_REPO == '' && vars.PARA_RUNNER_REPO == '') ||
-      (vars.PARA_SOURCE_REPO != '' && github.event_name == 'workflow_dispatch')) &&
+      (((vars.KOSMION_SOURCE_REPO == '' && vars.PARA_SOURCE_REPO == '') &&
+      (vars.KOSMION_RUNNER_REPO == '' && vars.PARA_RUNNER_REPO == '')) ||
+      ((vars.KOSMION_SOURCE_REPO != '' || vars.PARA_SOURCE_REPO != '') &&
+      github.event_name == 'workflow_dispatch')) &&
       (inputs.jobs == '' || contains(format(',{0},', inputs.jobs), ',rust,'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ vars.PARA_SOURCE_REPO || github.repository }}
-          ssh-key: ${{ vars.PARA_SOURCE_REPO != '' && secrets.PARA_DEPLOY_KEY || '' }}
+          repository: ${{ vars.KOSMION_SOURCE_REPO || vars.PARA_SOURCE_REPO || github.repository }}
+          ssh-key: ${{ (vars.KOSMION_SOURCE_REPO != '' || vars.PARA_SOURCE_REPO != '') && (secrets.KOSMION_DEPLOY_KEY || secrets.PARA_DEPLOY_KEY) || '' }}
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -71,7 +75,7 @@ jobs:
         if: always() && env.QUIET != ''
         shell: pwsh
         env:
-          LOG_PUBLIC_KEY: ${{ vars.PARA_LOG_PUBLIC_KEY }}
+          LOG_PUBLIC_KEY: ${{ vars.KOSMION_LOG_PUBLIC_KEY || vars.PARA_LOG_PUBLIC_KEY }}
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'logs.zip'
           Compress-Archive -Path (Join-Path $env:LOGS '*') -DestinationPath $zip -Force
@@ -96,16 +100,18 @@ jobs:
   web:
     name: web
     if: >-
-      ((vars.PARA_SOURCE_REPO == '' && vars.PARA_RUNNER_REPO == '') ||
-      (vars.PARA_SOURCE_REPO != '' && github.event_name == 'workflow_dispatch')) &&
+      (((vars.KOSMION_SOURCE_REPO == '' && vars.PARA_SOURCE_REPO == '') &&
+      (vars.KOSMION_RUNNER_REPO == '' && vars.PARA_RUNNER_REPO == '')) ||
+      ((vars.KOSMION_SOURCE_REPO != '' || vars.PARA_SOURCE_REPO != '') &&
+      github.event_name == 'workflow_dispatch')) &&
       (inputs.jobs == '' || contains(format(',{0},', inputs.jobs), ',web,'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ vars.PARA_SOURCE_REPO || github.repository }}
-          ssh-key: ${{ vars.PARA_SOURCE_REPO != '' && secrets.PARA_DEPLOY_KEY || '' }}
+          repository: ${{ vars.KOSMION_SOURCE_REPO || vars.PARA_SOURCE_REPO || github.repository }}
+          ssh-key: ${{ (vars.KOSMION_SOURCE_REPO != '' || vars.PARA_SOURCE_REPO != '') && (secrets.KOSMION_DEPLOY_KEY || secrets.PARA_DEPLOY_KEY) || '' }}
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@v4
@@ -122,7 +128,7 @@ jobs:
         if: always() && env.QUIET != ''
         shell: pwsh
         env:
-          LOG_PUBLIC_KEY: ${{ vars.PARA_LOG_PUBLIC_KEY }}
+          LOG_PUBLIC_KEY: ${{ vars.KOSMION_LOG_PUBLIC_KEY || vars.PARA_LOG_PUBLIC_KEY }}
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'logs.zip'
           Compress-Archive -Path (Join-Path $env:LOGS '*') -DestinationPath $zip -Force

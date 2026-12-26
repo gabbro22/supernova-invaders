@@ -1,4 +1,4 @@
-# Tests on GitHub's Windows runners, so no test run uses Tim's PC. One file, three modes:
+# Tests on GitHub's Windows runners, so no test run uses the user's PC. One file, three modes:
 #
 # - Inline (no repo variables set, the repo is public): the test job runs right here.
 # - Private source (variable TEST_RUNNER_REPO set): no job runs here, so no PR check needs the

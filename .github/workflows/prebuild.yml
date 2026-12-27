@@ -292,7 +292,7 @@ jobs:
       matrix:
         tier: ${{ fromJSON(needs.plan.outputs.tiers) }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     defaults:
       run:
         shell: powershell

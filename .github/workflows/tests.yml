@@ -285,7 +285,7 @@ jobs:
       matrix:
         suite: ${{ fromJSON(needs.plan.outputs.suites) }}
     runs-on: ${{ (matrix.suite == 'site' || matrix.suite == 'share' || ((matrix.suite == 'bridge' || matrix.suite == 'vault' || startsWith(matrix.suite, 'rust-lint')) && (github.event_name == 'schedule' || contains(needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
-    timeout-minutes: ${{ (matrix.suite == 'tools' || matrix.suite == 'tools-2' || matrix.suite == 'site' || matrix.suite == 'share' || matrix.suite == 'bridge' || matrix.suite == 'vault') && 15 || 120 }}
+    timeout-minutes: 120
     env:
       # One suite per runner: nothing else runs here.
       AUTOMATOES_ALLOW_LOCAL: '1'

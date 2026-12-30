@@ -578,7 +578,7 @@ jobs:
           Copy-Item -LiteralPath $recordPath -Destination (Join-Path $bundleDir 'build-record.json') -Force
           Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $bundleDir 'manifest.txt') -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'tools\installer') -Destination (Join-Path $bundleDir 'installer') -Recurse -Force
-          $iconFile = if ($isPaid) { 'solanum-gold.ico' } elseif ($env:TIER -eq 'alpha') { 'solanum-new-year.ico' } elseif ($env:TIER -eq 'beta') { 'app-new-year.ico' } else { 'app.ico' }
+          $iconFile = (Get-ReleaseTier $env:TIER).Icon
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "assets\$iconFile") -Destination (Join-Path $bundleDir $iconFile) -Force
           ConvertTo-Json -InputObject $info -Depth 3 | Set-Content -LiteralPath (Join-Path $bundleDir 'prebuild-info.json') -Encoding utf8
 

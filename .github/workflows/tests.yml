@@ -820,7 +820,7 @@ jobs:
           key: ${{ steps.lint-base-cache.outputs.cache-primary-key }}
 
       - name: Prune superseded Rust base caches
-        if: always() && (steps.rust-base-save.outcome == 'success' || steps.lint-base-save.outcome == 'success')
+        if: always() && inputs.pr == '' && (steps.rust-base-save.outcome == 'success' || steps.lint-base-save.outcome == 'success')
         env:
           GH_TOKEN: ${{ github.token }}
           PREFIX: rust-base-v1-${{ runner.os }}-
@@ -857,7 +857,7 @@ jobs:
           key: ${{ steps.lint-cache.outputs.cache-primary-key }}
 
       - name: Prune superseded Rust deps caches
-        if: always() && steps.rust-trim.outputs.save == 'true'
+        if: always() && inputs.pr == '' && steps.rust-trim.outputs.save == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           FAMILY: ${{ steps.rust-key.outputs.family }}

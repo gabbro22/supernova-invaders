@@ -54,6 +54,10 @@ on:
         description: 'Run name, so the caller can find this run'
         required: false
         default: ''
+      suites:
+        description: 'Precomputed JSON array of suite names (skips the plan job when set)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -71,12 +75,13 @@ concurrency:
 jobs:
   plan:
     if: >-
-      (vars.TEST_SOURCE_REPO != '' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.suites != '') &&
+      ((vars.TEST_SOURCE_REPO != '' &&
        (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) ||
       (vars.TEST_SOURCE_REPO == '' && vars.TEST_RUNNER_REPO == '' &&
        (github.event_name != 'pull_request' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
-         !github.event.pull_request.draft)))
+         !github.event.pull_request.draft))))
     # With the suites already planned nothing is checked out, and a Linux runner starts faster.
     runs-on: ${{ contains(inputs.test_args, '-Suites ') && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 10
@@ -278,13 +283,16 @@ jobs:
 
   test:
     needs: plan
-    if: needs.plan.outputs.suites != '' && needs.plan.outputs.suites != '[]'
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'workflow_dispatch' && inputs.suites != '' && inputs.suites != '[]') ||
+       (needs.plan.result == 'success' && needs.plan.outputs.suites != '' && needs.plan.outputs.suites != '[]'))
     name: test (${{ matrix.suite }})
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
-    runs-on: ${{ (matrix.suite == 'site' || matrix.suite == 'share' || ((matrix.suite == 'bridge' || matrix.suite == 'vault' || startsWith(matrix.suite, 'rust-lint')) && (github.event_name == 'schedule' || contains(needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
+        suite: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) }}
+    runs-on: ${{ (matrix.suite == 'site' || matrix.suite == 'share' || ((matrix.suite == 'bridge' || matrix.suite == 'vault' || startsWith(matrix.suite, 'rust-lint')) && (github.event_name == 'schedule' || contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 120
     env:
       # One suite per runner: nothing else runs here.
@@ -353,7 +361,7 @@ jobs:
           persist-credentials: false
 
       - name: Fetch main for -Changed
-        if: ${{ (!contains(needs.plan.outputs.args, '-RustCrates ') && contains(needs.plan.outputs.args, '-Changed') && startsWith(matrix.suite, 'rust')) || matrix.suite == 'tools' || matrix.suite == 'tools-2' }}
+        if: ${{ (!contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args, '-RustCrates ') && contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args, '-Changed') && startsWith(matrix.suite, 'rust')) || matrix.suite == 'tools' || matrix.suite == 'tools-2' }}
         env:
           FETCH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
         run: |
@@ -669,7 +677,8 @@ jobs:
       - name: Test
         id: test
         env:
-          JOB_ARGS: ${{ needs.plan.outputs.args }}
+          JOB_ARGS: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args }}
+          SKIP_PLAN: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && '1' || '' }}
           SUITE: ${{ matrix.suite }}
         run: |
           # GitHub's powershell shell sets Stop, and 2>&1 turns any stderr line of the run (a
@@ -677,6 +686,16 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $isUnix = ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix)
           $extraArgs = @("$env:JOB_ARGS" -split '\s+' | Where-Object { $_ })
+          if ($env:SKIP_PLAN -eq '1') {
+            $bad = @($extraArgs | Where-Object { $_ -notmatch '^-?[A-Za-z][A-Za-z0-9_,-]*$' })
+            if ($bad.Count) { Write-Host "Refused test_args: $($bad -join ' ')"; exit 1 }
+            $sanitized = @()
+            for ($i = 0; $i -lt $extraArgs.Count; $i++) {
+              if ($extraArgs[$i] -ieq '-Only' -or $extraArgs[$i] -ieq '-Suites') { $i++; continue }
+              $sanitized += $extraArgs[$i]
+            }
+            $extraArgs = $sanitized
+          }
           # Non-Rust suites were already selected by plan and skip Fetch main, so omit -Changed and -RustCrates.
           # Rust suites with precomputed -RustCrates also skip Fetch main and omit -Changed.
           if (-not $env:SUITE.StartsWith('rust')) {
@@ -899,7 +918,7 @@ jobs:
 
   report:
     needs: [plan, test]
-    if: always() && needs.plan.result != 'skipped'
+    if: always() && (needs.plan.result != 'skipped' || (github.event_name == 'workflow_dispatch' && inputs.suites != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -947,8 +966,8 @@ jobs:
       - name: Join the suite lines
         id: summary
         env:
-          SUITES: ${{ needs.plan.outputs.suites }}
-          PLAN: ${{ needs.plan.result }}
+          SUITES: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites }}
+          PLAN: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && 'success' || needs.plan.result }}
           TEST_RESULT: ${{ needs.test.result }}
         run: |
           $suites = @()

@@ -81,20 +81,28 @@ jobs:
           $now = [DateTime]::UtcNow
           "week=$($now.Year)-$([int][Math]::Floor($now.DayOfYear / 7))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
-      # The same paths and keys as the rust suite in tests.yml, or it is never found.
-      - name: Restore the tests' Rust cache
+      # The same base and target paths and keys as the rust suite in tests.yml, or it is never found.
+      - name: Restore the tests' Rust base cache
         uses: actions/cache/restore@v4
         with:
           path: |
             ~\.rustup\toolchains\1.*
             ~\.cargo\registry\index
             ~\.cargo\registry\cache
-            native\target
             native\text-reader\models
-          key: rust-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml') }}
+          key: rust-base-v1-${{ runner.os }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock') }}
           restore-keys: |
-            rust-deps-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
-            rust-deps-${{ runner.os }}-
+            rust-base-v1-${{ runner.os }}-
+
+      - name: Restore the tests' Rust cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            native\target
+          key: rust-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-${{ hashFiles('native/rust-toolchain.toml', 'native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+          restore-keys: |
+            rust-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
+            rust-deps-v2-${{ runner.os }}-
 
       # The crates, the profile and the linker are the rust suite's, so its cache fits. That profile
       # optimizes what reads text and compares pictures.

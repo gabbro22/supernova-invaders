@@ -575,25 +575,16 @@ jobs:
           $setupPath = Join-Path $env:GITHUB_WORKSPACE "dist\$setupName"
           $recordPath = Join-Path $env:GITHUB_WORKSPACE 'dist\build-record.json'
           if ($isPaid) {
-            # Paid tiers defer ISCC until finalize-pack embeds locally signed manifest.sig;
-            # write a pre-build record proving clean commit + smoke test + manifest hash.
-            $rec = [ordered]@{
-              tier            = $env:TIER
-              label           = $tag
-              commit          = $env:TARGET_SHA
-              shippingChanges = @()
-              smokeTest       = $true
-              sourceVisible   = $false
-              setup           = $setupName
-              setupSha256     = ''
-              manifestSha256  = Get-FileSha256 -Path $manifestPath
-              builtAt         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+            # Check the measured record in place. Seal these same bytes with the staged files.
+            $rec = Read-BuildRecord -Path $recordPath
+            if (-not $rec -or -not (Test-StagedBuildRecord -Record $rec -Tier $env:TIER -Label $tag `
+                -Commit $env:TARGET_SHA -SetupName $setupName -ManifestPath $manifestPath)) {
+              throw "The measured build record for $env:TIER does not match the staged files."
             }
-            ConvertTo-Json -InputObject $rec -Depth 3 | Set-Content -LiteralPath $recordPath -Encoding utf8
           }
           $changesPath = Join-Path $appDir 'CHANGES.md'
           $changesSha = if (Test-Path -LiteralPath $changesPath -PathType Leaf) { Get-FileSha256 -Path $changesPath } else { '' }
-          $setupSha = if (Test-Path -LiteralPath $setupPath -PathType Leaf) { Get-FileSha256 -Path $setupPath } else { '' }
+          $setupSha = if (-not $isPaid -and (Test-Path -LiteralPath $setupPath -PathType Leaf)) { Get-FileSha256 -Path $setupPath } else { '' }
 
           # Extract helper public key hex for paid manifest.sig verification during finalize-pack.
           $keySrcPath = Join-Path $env:GITHUB_WORKSPACE 'native\session-helper\build_tables.rs'
@@ -623,7 +614,7 @@ jobs:
           if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
           Copy-Item -LiteralPath $appDir -Destination (Join-Path $bundleDir 'Automatoes') -Recurse -Force
-          if (Test-Path -LiteralPath $setupPath -PathType Leaf) {
+          if (-not $isPaid -and (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
             Copy-Item -LiteralPath $setupPath -Destination (Join-Path $bundleDir $setupName) -Force
           }
           Copy-Item -LiteralPath $recordPath -Destination (Join-Path $bundleDir 'build-record.json') -Force

@@ -1016,7 +1016,47 @@ jobs:
           $body = (@($head, '', "Tested: $sha", '', '```') + $lines + @('```', '', "Log: $env:RUN_URL")) -join "`n"
           $file = "$env:RUNNER_TEMP/comment.md"
           [IO.File]::WriteAllText($file, $body, (New-Object Text.UTF8Encoding $false))
-          gh pr comment $env:PR --repo $env:REPO --body-file $file
+          $existingId = ''
+          if ([int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
+            $logMarker = "Log: $env:RUN_URL"
+            try {
+              $global:LASTEXITCODE = 0
+              # Discard stderr and never include stdout in warnings: gh --paginate streams earlier
+              # pages as they arrive, so a later-page failure would leak private PR comments.
+              $rawPages = @(& gh api --paginate --slurp "repos/$env:REPO/issues/$env:PR/comments" 2>$null)
+              if ($LASTEXITCODE -ne 0) {
+                throw "gh api exited $LASTEXITCODE"
+              }
+              try {
+                $parsedPages = (($rawPages -join "`n") | ConvertFrom-Json)
+              } catch {
+                throw 'invalid JSON response'
+              }
+              foreach ($page in @($parsedPages)) {
+                if ($null -eq $page) { continue }
+                foreach ($c in @($page)) {
+                  if ($null -eq $c -or -not $c.id -or -not $c.body) { continue }
+                  $bodyLines = @(([string]$c.body) -split '\r?\n' | ForEach-Object { $_.Trim() })
+                  if ($bodyLines.Count -gt 0 -and $bodyLines[0] -match '^orch-tests:' -and ($bodyLines -ccontains $logMarker)) {
+                    $existingId = [string]$c.id
+                  }
+                }
+              }
+            } catch {
+              Write-Warning "Could not look up prior PR comment for this run ($($_.Exception.Message)); posting a new comment."
+            }
+          }
+          if ($existingId) {
+            $global:LASTEXITCODE = 0
+            $null = & gh api -X PATCH "repos/$env:REPO/issues/comments/$existingId" -F "body=@$file" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Could not update prior PR comment $existingId (gh api exited $LASTEXITCODE); posting a new comment."
+              $existingId = ''
+            }
+          }
+          if (-not $existingId) {
+            gh pr comment $env:PR --repo $env:REPO --body-file $file
+          }
 
       # One artifact per run: summary.txt plus each suite's report (sealed in runner mode), which
       # tools\test_cloud.ps1 downloads. Quoted '0'/'6' because numeric 0 is falsy in && ||.

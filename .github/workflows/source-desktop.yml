@@ -1,0 +1,89 @@
+name: source desktop
+run-name: desktop-${{ inputs.ref }}-${{ inputs.request }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source commit
+        required: true
+      request:
+        description: Request ID
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    if: vars.TEST_SOURCE_REPO != ''
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Validate source
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_REF: ${{ inputs.ref }}
+          REQUEST_ID: ${{ inputs.request }}
+        run: |
+          if ($env:SOURCE_REPO -notmatch '^[^/\s]+/[^/\s]+$' -or
+              $env:SOURCE_REF -cnotmatch '^[0-9a-f]{40}\z' -or
+              $env:REQUEST_ID -cnotmatch '^[0-9a-f]{32}\z') { throw 'Invalid source request.' }
+          foreach ($part in @($env:SOURCE_REPO) + @($env:SOURCE_REPO.Split('/'))) {
+            Write-Host "::add-mask::$part"
+            Write-Host "::add-mask::$($part.ToLowerInvariant())"
+          }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Build and seal
+        env:
+          SOURCE_REF: ${{ inputs.ref }}
+          LOG_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'desktop.log'
+          $zip = Join-Path $env:RUNNER_TEMP 'desktop.zip'
+          $sealedDesktop = Join-Path $env:RUNNER_TEMP 'desktop.sealed'
+          $sealedLog = Join-Path $env:RUNNER_TEMP 'desktop-log.sealed'
+          Remove-Item -LiteralPath $log, $zip, $sealedDesktop, $sealedLog -Force -ErrorAction SilentlyContinue
+          . ./tools/source_desktop.ps1
+          try {
+            if ((git rev-parse HEAD) -cne $env:SOURCE_REF) { throw 'Unexpected checkout.' }
+            & ./tools/build-source-desktop.ps1 -Package *> $log
+            Assert-SealedDesktopArtifact -Path $sealedDesktop
+          } catch {
+            Remove-Item -LiteralPath $sealedDesktop, $zip -Force -ErrorAction SilentlyContinue
+            # Keep diagnostics private even when the source build or sealing fails.
+            if (Test-Path -LiteralPath $log -PathType Leaf) {
+              try {
+                if ([string]::IsNullOrWhiteSpace($env:LOG_PUBLIC_KEY)) { throw 'Missing public key.' }
+                . ./tools/test_seal.ps1
+                Protect-TestFile -InFile $log -OutFile $sealedLog -PublicKeyXml $env:LOG_PUBLIC_KEY
+                Assert-SealedDesktopArtifact -Path $sealedLog
+              } catch {
+                Remove-Item -LiteralPath $sealedLog -Force -ErrorAction SilentlyContinue
+                Write-Host 'Diagnostic log sealing failed; no log artifact will be uploaded.'
+              }
+            }
+            Write-Error 'Source desktop build or sealing failed.'
+            exit 1
+          } finally {
+            Remove-Item -LiteralPath $log, $zip -Force -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: desktop-log-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/desktop-log.sealed
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/desktop.sealed
+          if-no-files-found: error
+          compression-level: 0

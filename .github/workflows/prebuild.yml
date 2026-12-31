@@ -164,20 +164,33 @@ jobs:
             const rootTree = await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${commitObj.commit.tree.sha}`, sourceToken);
             const findEntry = (tree, name) => (tree.tree || []).find((e) => e.path === name);
             const toolsEntry = findEntry(rootTree, 'tools');
-            const toolsTree = toolsEntry ? await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${toolsEntry.sha}`, sourceToken) : { tree: [] };
-            const siteEntry = findEntry(rootTree, 'site');
-            const siteTree = siteEntry ? await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${siteEntry.sha}`, sourceToken) : { tree: [] };
-            const siteAssetsEntry = findEntry(siteTree, 'assets');
-            const siteAssetsTree = siteAssetsEntry ? await ghJson(`https://api.github.com/repos/${sourceRepo}/git/trees/${siteAssetsEntry.sha}`, sourceToken) : { tree: [] };
-
-            const oidMap = [
-              ['native', findEntry(rootTree, 'native')?.sha || 'missing'],
-              ['assets', findEntry(rootTree, 'assets')?.sha || 'missing'],
-              ['presets', findEntry(rootTree, 'presets')?.sha || 'missing'],
-              ['tools/installer', findEntry(toolsTree, 'installer')?.sha || 'missing'],
-              ['tools/background-session-guard.ps1', findEntry(toolsTree, 'background-session-guard.ps1')?.sha || 'missing'],
-              ['site/assets/solanum-tomato.png', findEntry(siteAssetsTree, 'solanum-tomato.png')?.sha || 'missing'],
-            ];
+            const readTree = (entry) => ghJson(
+              `https://api.github.com/repos/${sourceRepo}/git/trees/${entry.sha}`, sourceToken
+            );
+            const toolsTree = toolsEntry ? await readTree(toolsEntry) : { tree: [] };
+            const inputFile = findEntry(toolsTree, 'prebuild-inputs.json');
+            // A requested backport can predate the inventory. Verify it against today's inputs.
+            const inventory = await ghJson(inputFile
+              ? `https://api.github.com/repos/${sourceRepo}/git/blobs/${inputFile.sha}`
+              : `https://api.github.com/repos/${sourceRepo}/contents/tools/prebuild-inputs.json?ref=main`, sourceToken);
+            const paths = JSON.parse(Buffer.from(inventory.content, 'base64').toString('utf8'));
+            if (!Array.isArray(paths) || !paths.length) throw new Error('Prebuild inputs are missing');
+            const trees = new Map([['', rootTree], ['tools', toolsTree]]);
+            const oidMap = [];
+            for (const path of paths) {
+              const names = path.split('/');
+              const leaf = names.pop();
+              let parent = '';
+              for (const name of names) {
+                const child = parent ? parent + '/' + name : name;
+                if (!trees.has(child)) {
+                  const entry = findEntry(trees.get(parent), name);
+                  trees.set(child, entry ? await readTree(entry) : { tree: [] });
+                }
+                parent = child;
+              }
+              oidMap.push([path, findEntry(trees.get(parent), leaf)?.sha || 'missing']);
+            }
             const canonical = oidMap.map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
             const codeHash = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16);
 
@@ -210,8 +223,8 @@ jobs:
             const labelsHash = crypto.createHash('sha256').update(labelsStr, 'utf8').digest('hex').slice(0, 12);
             const prebuildKey = `prebuild-${codeHash}-${labelsHash}`;
 
-            // Identify this workflow blob and key build entry scripts so fixing any of them resets
-            // the failure circuit breaker, while unrelated commits or tests.yml syncs keep it open.
+            // The shipping hash already covers build scripts. Reset on a workflow fix as well as
+            // shipping changes, while unrelated commits or tests.yml syncs keep the failure count.
             let workflowHash = String(process.env.GITHUB_SHA || 'unknown').slice(0, 8);
             try {
               const wfObj = await ghJson(
@@ -226,11 +239,6 @@ jobs:
             }
             const failScopeCanonical = [
               ['workflow', workflowHash],
-              ['tools/build-local-exe.ps1', findEntry(toolsTree, 'build-local-exe.ps1')?.sha || 'missing'],
-              ['tools/build_finish.ps1', findEntry(toolsTree, 'build_finish.ps1')?.sha || 'missing'],
-              ['tools/rust_build.ps1', findEntry(toolsTree, 'rust_build.ps1')?.sha || 'missing'],
-              ['tools/setup_name.ps1', findEntry(toolsTree, 'setup_name.ps1')?.sha || 'missing'],
-              ['tools/build_record.ps1', findEntry(toolsTree, 'build_record.ps1')?.sha || 'missing'],
             ].map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
             const failScopeHash = crypto.createHash('sha256').update(failScopeCanonical, 'utf8').digest('hex').slice(0, 8);
             const failKey = `prebuild-fail-${codeHash}-${labelsHash}-${failScopeHash}`;

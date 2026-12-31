@@ -68,6 +68,7 @@ jobs:
           INPUT_TIERS: ${{ inputs.tiers || 'beta,alpha,solanum,solanum-max' }}
           INPUT_FORCE: ${{ inputs.force || 'false' }}
           FAIL_THRESHOLD: ${{ vars.PREBUILD_FAIL_THRESHOLD || '2' }}
+          QUEUE_YIELD_LIMIT: ${{ vars.PREBUILD_QUEUE_YIELD_LIMIT || '5' }}
         run: |
           set -euo pipefail
           if [ -z "$SOURCE_REPO" ] || ! [[ "$SOURCE_REPO" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
@@ -235,6 +236,7 @@ jobs:
             const failKey = `prebuild-fail-${codeHash}-${labelsHash}-${failScopeHash}`;
 
             // Skip if an unexpired prebuild marker artifact already exists for this exact codeHash + labelsHash.
+            let retryMsg = '';
             if (!force) {
               const arts = await ghJson(`https://api.github.com/repos/${runnerRepo}/actions/artifacts?name=${encodeURIComponent(prebuildKey)}&per_page=5`, ghToken);
               const hit = (arts.artifacts || []).find((a) => !a.expired);
@@ -267,11 +269,52 @@ jobs:
                   return;
                 }
                 if (failedRuns.size > 0) {
-                  console.log(`Pre-build retrying ${failKey} after ${failedRuns.size} failed run(s) within 24h (limit ${failThreshold}).`);
+                  retryMsg = `Pre-build retrying ${failKey} after ${failedRuns.size} failed run(s) within 24h (limit ${failThreshold}).`;
+                }
+              }
+
+              // Yield to active/queued tests.yml runs only when a pre-build would actually run.
+              const rawYieldEnv = process.env.QUEUE_YIELD_LIMIT;
+              const rawYield = rawYieldEnv === undefined ? '5' : String(rawYieldEnv).trim();
+              let yieldLimit = 5;
+              if (rawYield === '') {
+                if (rawYieldEnv !== undefined && String(rawYieldEnv).length > 0) {
+                  console.warn(`Invalid PREBUILD_QUEUE_YIELD_LIMIT '${rawYieldEnv}'; using default 5.`);
+                }
+              } else if (/^\d+$/.test(rawYield)) {
+                yieldLimit = Number(rawYield);
+              } else {
+                console.warn(`Invalid PREBUILD_QUEUE_YIELD_LIMIT '${rawYield}'; using default 5.`);
+              }
+              if (yieldLimit > 0) {
+                try {
+                  const [qRuns, ipRuns] = await Promise.all([
+                    ghJson(`https://api.github.com/repos/${runnerRepo}/actions/workflows/tests.yml/runs?status=queued&per_page=1`, ghToken),
+                    ghJson(`https://api.github.com/repos/${runnerRepo}/actions/workflows/tests.yml/runs?status=in_progress&per_page=1`, ghToken),
+                  ]);
+                  const qCount = qRuns?.total_count;
+                  const ipCount = ipRuns?.total_count;
+                  if (typeof qCount !== 'number' || !Number.isFinite(qCount) || qCount < 0 ||
+                      typeof ipCount !== 'number' || !Number.isFinite(ipCount) || ipCount < 0) {
+                    throw new Error('malformed workflow runs response');
+                  }
+                  const activeTotal = qCount + ipCount;
+                  if (activeTotal >= yieldLimit) {
+                    const msg = `Pre-build deferred: tests.yml has ${activeTotal} active/queued run(s) (limit ${yieldLimit}). Set PREBUILD_QUEUE_YIELD_LIMIT=0 to disable or dispatch with force=true to run anyway.`;
+                    console.log(`::notice::${msg}`);
+                    if (process.env.GITHUB_STEP_SUMMARY) {
+                      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${msg}\n`);
+                    }
+                    fs.appendFileSync(process.env.GITHUB_OUTPUT, `needed=false\ncode_hash=${codeHash}\nprebuild_key=${prebuildKey}\nfail_key=${failKey}\n`);
+                    return;
+                  }
+                } catch (e) {
+                  console.warn(`Could not check tests.yml queue depth; continuing pre-build (${e.message || e}).`);
                 }
               }
             }
 
+            if (retryMsg) console.log(retryMsg);
             console.log(`Pre-build needed: ${prebuildKey} (${tiers.join(', ')})`);
             fs.appendFileSync(
               process.env.GITHUB_OUTPUT,

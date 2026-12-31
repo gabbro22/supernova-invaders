@@ -424,10 +424,9 @@ jobs:
                     try {
                       if ($resp.IsSuccessStatusCode) { continue }
                       $status = [int]$resp.StatusCode
-                      $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                     } finally { $resp.Dispose() }
-                    if ($status -ne 422 -or $attempt -eq 4) { throw "Upload $($entry.Name) failed: HTTP $status $body" }
-                    Write-Host "  Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4): $body; deleting the existing asset and retrying"
+                    if ($status -ne 422 -or $attempt -eq 4) { throw "Upload $($entry.Name) failed: HTTP $status" }
+                    Write-Host "  Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4), deleting the existing asset and retrying"
                     $retry.Add($entry)
                   }
                   $remaining = $retry.ToArray()
@@ -910,10 +909,9 @@ jobs:
                         try {
                           if ($resp.IsSuccessStatusCode) { continue }
                           $status = [int]$resp.StatusCode
-                          $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                         } finally { $resp.Dispose() }
-                        if ($status -ne 422 -or $attempt -eq 4) { throw "Uploading $($entry.Name) to draft release $directReleaseId failed (HTTP $status): $body" }
-                        "Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4): $body; retrying" | Out-File -FilePath $log -Append -Encoding utf8
+                        if ($status -ne 422 -or $attempt -eq 4) { throw "Uploading $($entry.Name) to draft release $directReleaseId failed (HTTP $status)" }
+                        "Upload $($entry.Name) got HTTP 422 (attempt $attempt of 4), retrying" | Out-File -FilePath $log -Append -Encoding utf8
                         $retry.Add($entry)
                       }
                       $remaining = $retry.ToArray()

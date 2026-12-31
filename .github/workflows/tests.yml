@@ -54,6 +54,14 @@ on:
         description: 'Run name, so the caller can find this run'
         required: false
         default: ''
+      suites:
+        description: 'Precomputed JSON array of suite names (skips the plan job when set)'
+        required: false
+        default: ''
+      pack:
+        description: 'Optional JSON map of packed job names to {suites, timeoutMinutes}'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -62,21 +70,29 @@ permissions:
 # A newer PR push replaces the PR's running check. A push to main never cancels the running full
 # run: the newest main push waits in the queue (GitHub keeps one pending run per group) and runs
 # next, so every full run finishes and the latest main is always tested.
+#
+# A dispatch joins its PR's replacement group only through the pr input, never through its name.
+# Dispatches with independently generated keys and no pr input (such as tools\test.ps1 -KeepRun)
+# stay outside that group; repeated or empty manual run_key values on the same ref can still share
+# a group (and GitHub can drop a middle pending run even when cancel-in-progress is false). Setting
+# the repo variable TEST_CANCEL_SUPERSEDED to 0 on the runner gives every workflow_dispatch its own
+# github.run_id group with cancel-in-progress false.
 concurrency:
-  group: tests-${{ inputs.pr || github.event.pull_request.number || inputs.run_key || github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'run' }}
+  group: tests-${{ (vars.TEST_CANCEL_SUPERSEDED == '0' && github.event_name == 'workflow_dispatch' && github.run_id) || (vars.TEST_CANCEL_SUPERSEDED != '0' && inputs.pr) || github.event.pull_request.number || inputs.run_key || inputs.pr || github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || (vars.TEST_CANCEL_SUPERSEDED != '0' && inputs.pr) && 'pr' || 'run' }}
   # Only a newer push to the same PR cancels (directly, or handed to the runner with a pr input);
   # a full run on main is never cut short by the next merge.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr != '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (vars.TEST_CANCEL_SUPERSEDED != '0' && inputs.pr != '') }}
 
 jobs:
   plan:
     if: >-
-      (vars.TEST_SOURCE_REPO != '' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.suites != '') &&
+      ((vars.TEST_SOURCE_REPO != '' &&
        (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) ||
       (vars.TEST_SOURCE_REPO == '' && vars.TEST_RUNNER_REPO == '' &&
        (github.event_name != 'pull_request' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
-         !github.event.pull_request.draft)))
+         !github.event.pull_request.draft))))
     # With the suites already planned nothing is checked out, and a Linux runner starts faster.
     runs-on: ${{ contains(inputs.test_args, '-Suites ') && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 10
@@ -166,6 +182,7 @@ jobs:
           NODE
 
       - name: Mask source repo and validate ref
+        id: source
         if: env.QUIET == '1' && !contains(inputs.test_args, '-Suites ')
         env:
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
@@ -278,13 +295,22 @@ jobs:
 
   test:
     needs: plan
-    if: needs.plan.outputs.suites != '' && needs.plan.outputs.suites != '[]'
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'workflow_dispatch' && inputs.suites != '' && inputs.suites != '[]') ||
+       (needs.plan.result == 'success' && needs.plan.outputs.suites != '' && needs.plan.outputs.suites != '[]'))
     name: test (${{ matrix.suite }})
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: write
+    outputs:
+      inline_reported: ${{ steps.inline-finish.outputs.done }}
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
-    runs-on: ${{ (matrix.suite == 'site' || matrix.suite == 'share' || ((matrix.suite == 'bridge' || matrix.suite == 'vault' || startsWith(matrix.suite, 'rust-lint')) && (github.event_name == 'schedule' || contains(needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
+        suite: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) }}
+    runs-on: ${{ (matrix.suite == 'site' || matrix.suite == 'share' || matrix.suite == 'pack-small' || ((matrix.suite == 'bridge' || matrix.suite == 'vault' || startsWith(matrix.suite, 'rust-lint')) && (github.event_name == 'schedule' || contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args, '-LinuxOk')))) && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 120
     env:
       # One suite per runner: nothing else runs here.
@@ -297,6 +323,7 @@ jobs:
         shell: pwsh
     steps:
       - name: Mask source repo and validate ref
+        id: source
         if: env.QUIET == '1'
         env:
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
@@ -353,7 +380,7 @@ jobs:
           persist-credentials: false
 
       - name: Fetch main for -Changed
-        if: ${{ (!contains(needs.plan.outputs.args, '-RustCrates ') && contains(needs.plan.outputs.args, '-Changed') && startsWith(matrix.suite, 'rust')) || matrix.suite == 'tools' || matrix.suite == 'tools-2' }}
+        if: ${{ (!contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args, '-RustCrates ') && contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args, '-Changed') && startsWith(matrix.suite, 'rust')) || matrix.suite == 'tools' || matrix.suite == 'tools-2' || matrix.suite == 'pack-tools' }}
         env:
           FETCH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
         run: |
@@ -392,7 +419,7 @@ jobs:
       # so crates dropped from Cargo.lock do not pile up.
       - name: Rust cache key
         id: rust-key
-        if: startsWith(matrix.suite, 'rust')
+        if: startsWith(matrix.suite, 'rust') || (matrix.suite == 'pack-small' && contains(inputs.pack, 'rust-lint-shipped'))
         env:
           SUITE: ${{ matrix.suite }}
         run: |
@@ -404,7 +431,7 @@ jobs:
             'rust-window'
           } elseif ($env:SUITE -eq 'rust-lint-window') {
             'rust-lint'
-          } elseif ($env:SUITE -like 'rust-lint-shipped*') {
+          } elseif ($env:SUITE -like 'rust-lint-shipped*' -or $env:SUITE -eq 'pack-small') {
             'rust-lint-shipped'
           } elseif ($env:SUITE -eq 'rust-bench') {
             'rust'
@@ -426,7 +453,7 @@ jobs:
       # check the Windows target from a Linux runner. The setup lives here and not in test.ps1
       # because this file always comes from main, and it also lints branches older than itself.
       - name: Point Cargo at Windows from Linux
-        if: runner.os == 'Linux' && startsWith(matrix.suite, 'rust-lint')
+        if: runner.os == 'Linux' && (startsWith(matrix.suite, 'rust-lint') || (matrix.suite == 'pack-small' && contains(inputs.pack, 'rust-lint-shipped')))
         run: |
           "CARGO_BUILD_TARGET=x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
           # libz-sys is the only crate that compiles C for Windows. Nothing here links, so Cargo skips
@@ -467,7 +494,7 @@ jobs:
       # again under the exact paths it was saved with (scan.yml reads them too).
       - name: Restore the Linux lint base cache
         id: lint-base-cache
-        if: startsWith(matrix.suite, 'rust-lint') && runner.os == 'Linux'
+        if: (startsWith(matrix.suite, 'rust-lint') || (matrix.suite == 'pack-small' && contains(inputs.pack, 'rust-lint-shipped'))) && runner.os == 'Linux'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -480,7 +507,7 @@ jobs:
 
       - name: Restore the Linux lint cache
         id: lint-cache
-        if: startsWith(matrix.suite, 'rust-lint') && runner.os == 'Linux'
+        if: (startsWith(matrix.suite, 'rust-lint') || (matrix.suite == 'pack-small' && contains(inputs.pack, 'rust-lint-shipped'))) && runner.os == 'Linux'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -491,7 +518,7 @@ jobs:
             ${{ steps.rust-key.outputs.family }}-deps-v2-${{ runner.os }}-
 
       - name: Verify or cleanly install Rust toolchain
-        if: startsWith(matrix.suite, 'rust')
+        if: startsWith(matrix.suite, 'rust') || (matrix.suite == 'pack-small' && contains(inputs.pack, 'rust-lint-shipped'))
         env:
           RUST_BASE_HIT: ${{ steps.rust-base-cache.outputs.cache-hit || steps.lint-base-cache.outputs.cache-hit }}
         run: |
@@ -644,7 +671,7 @@ jobs:
           exit 0
 
       - name: Cache bridge npm dependencies
-        if: matrix.suite == 'bridge'
+        if: matrix.suite == 'bridge' || (matrix.suite == 'pack-small' && contains(inputs.pack, '"bridge"'))
         uses: actions/cache@v4
         with:
           path: |
@@ -669,27 +696,148 @@ jobs:
       - name: Test
         id: test
         env:
-          JOB_ARGS: ${{ needs.plan.outputs.args }}
+          JOB_ARGS: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args }}
+          SKIP_PLAN: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && '1' || '' }}
           SUITE: ${{ matrix.suite }}
+          PACK_JSON: ${{ inputs.pack }}
+          LOG_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
         run: |
           # GitHub's powershell shell sets Stop, and 2>&1 turns any stderr line of the run (a
           # faulthandler dump, a warning) into a terminating error that kills the whole run.
           $ErrorActionPreference = 'Continue'
           $isUnix = ([Environment]::OSVersion.Platform -eq [PlatformID]::Unix)
           $extraArgs = @("$env:JOB_ARGS" -split '\s+' | Where-Object { $_ })
+          if ($env:SKIP_PLAN -eq '1') {
+            $bad = @($extraArgs | Where-Object { $_ -notmatch '^-?[A-Za-z][A-Za-z0-9_,-]*$' })
+            if ($bad.Count) { Write-Host "Refused test_args: $($bad -join ' ')"; exit 1 }
+            $sanitized = @()
+            for ($i = 0; $i -lt $extraArgs.Count; $i++) {
+              if ($extraArgs[$i] -ieq '-Only' -or $extraArgs[$i] -ieq '-Suites') { $i++; continue }
+              $sanitized += $extraArgs[$i]
+            }
+            $extraArgs = $sanitized
+          }
+          function Get-MemberExtraArgs([string]$MemberSuite, [string[]]$BaseArgs) {
+            if (-not $MemberSuite.StartsWith('rust')) {
+              $filtered = @()
+              for ($i = 0; $i -lt $BaseArgs.Count; $i++) {
+                if ($BaseArgs[$i] -ieq '-Changed') { continue }
+                if ($BaseArgs[$i] -ieq '-RustCrates') { $i++; continue }
+                $filtered += $BaseArgs[$i]
+              }
+              return $filtered
+            }
+            if ($BaseArgs -contains '-RustCrates') {
+              return @($BaseArgs | Where-Object { $_ -ine '-Changed' })
+            }
+            return $BaseArgs
+          }
+          $packEntry = $null
+          if ($env:PACK_JSON) {
+            try {
+              $packObj = $env:PACK_JSON | ConvertFrom-Json -ErrorAction Stop
+              $prop = $packObj.PSObject.Properties[$env:SUITE]
+              if ($prop -and $prop.Value -and $prop.Value.suites) { $packEntry = $prop.Value }
+            } catch {
+              Write-Host 'Invalid pack JSON input'
+              exit 1
+            }
+          }
+          $summaryDir = Join-Path $env:RUNNER_TEMP 'summary'
+          New-Item -ItemType Directory -Force -Path $summaryDir | Out-Null
+          if ($null -ne $packEntry) {
+            $memberSuites = @($packEntry.suites | ForEach-Object { [string]$_ } | Where-Object { $_ })
+            if (-not $memberSuites.Count) { Write-Host "Packed job $env:SUITE has no suites"; exit 1 }
+            $badMembers = @($memberSuites | Where-Object { $_ -cnotmatch '^[a-z0-9-]+$' })
+            if ($badMembers.Count) { Write-Host "Refused packed suite name(s): $($badMembers -join ', ')"; exit 1 }
+            $defaultMin = if ($env:SUITE -eq 'pack-tools') { 10 } else { 5 }
+            $timeoutMin = $defaultMin
+            if ($null -ne $packEntry.PSObject.Properties['timeoutMinutes']) {
+              $parsedMin = 0
+              if ([int]::TryParse([string]$packEntry.timeoutMinutes, [ref]$parsedMin) -and $parsedMin -ge 0) {
+                $timeoutMin = $parsedMin
+              }
+            }
+            $timeoutLabel = if ($timeoutMin -gt 0) { "${timeoutMin}m" } else { 'disabled (0)' }
+            Write-Host "Packed job $env:SUITE running suites: $($memberSuites -join ', ') (per-suite timeout: $timeoutLabel)"
+            Import-Module ./tools/test_job.psm1 -Force
+            if ($env:QUIET -eq '1') { . ./tools/test_seal.ps1 }
+            $sealedDir = Join-Path $env:RUNNER_TEMP 'sealed'
+            $plainDir = Join-Path $env:RUNNER_TEMP 'packed-logs'
+            if ($env:QUIET -eq '1') { New-Item -ItemType Directory -Force -Path $sealedDir | Out-Null }
+            else { New-Item -ItemType Directory -Force -Path $plainDir | Out-Null }
+            $overallCode = 0
+            $timeoutSec = $timeoutMin * 60
+            $explicitOnly = [bool]($env:JOB_ARGS -match '(?:^|\s)-Only(?:\s|$)')
+            foreach ($member in $memberSuites) {
+              $memberExtra = @(Get-MemberExtraArgs -MemberSuite $member -BaseArgs $extraArgs)
+              $memberLog = Join-Path $env:RUNNER_TEMP "test-$member.log"
+              if (Test-Path $memberLog) { Remove-Item -LiteralPath $memberLog -Force -ErrorAction SilentlyContinue }
+              if ($isUnix) {
+                $exe = (Get-Command pwsh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+                $memberArgs = @('-NoProfile', '-File', 'tools/test.ps1', '-Local') + $memberExtra + @('-Only', $member)
+              } else {
+                $exe = (Get-Command powershell.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+                $memberArgs = @('-ExecutionPolicy', 'Bypass', '-File', 'tools\test.ps1', '-Local') + $memberExtra + @('-Only', $member)
+              }
+              # This step runs in pwsh. Its module folders stop Windows PowerShell from loading its
+              # own modules (Get-FileHash, Get-Acl), so the child gets the machine's module path.
+              $stepModulePath = $env:PSModulePath
+              if (-not $isUnix) { $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine') }
+              try {
+                $res = Invoke-TestJobProcess -FilePath $exe -Arguments $memberArgs -WorkingDirectory $PWD -TimeoutSeconds $timeoutSec -OutputPath $memberLog
+              } finally {
+                $env:PSModulePath = $stepModulePath
+              }
+              $memberLines = @()
+              if (Test-Path $memberLog) {
+                $rawLog = @(Get-Content $memberLog -ErrorAction SilentlyContinue)
+                if (-not $env:QUIET) { $rawLog | ForEach-Object { Write-Host $_ } }
+                $memberLines = @($rawLog | Where-Object { $_ -match '^\s+\S+\s+(PASS|FAIL|nothing to test)\b' -and $_ -notmatch '^\s+total\s' })
+              }
+              if ($res.TimedOut) {
+                $memberLines = @(('  {0,-15} FAIL {1,8}' -f $member, "timed out after ${timeoutMin}m"))
+                Write-Host "  $member timed out after ${timeoutMin}m (per-suite limit; continuing remaining suites)."
+                $overallCode = 1
+              } elseif (-not $memberLines.Count) {
+                $memberLines = @(('  {0,-15} FAIL {1,8}' -f $member, 'no result'))
+                $overallCode = 1
+              } elseif ($res.ExitCode -ne 0 -and @($memberLines | Where-Object { $_ -match '\sFAIL\b' }).Count -eq 0) {
+                $memberLines = @(('  {0,-15} FAIL {1,8}' -f $member, "exit $($res.ExitCode)"))
+                $overallCode = 1
+              } elseif ($res.ExitCode -ne 0 -or @($memberLines | Where-Object { $_ -match '\sFAIL\b' }).Count -gt 0) {
+                $overallCode = 1
+              } elseif ($explicitOnly -and @($memberLines | Where-Object { $_ -match '\snothing to test\b' }).Count -gt 0) {
+                $overallCode = 1
+              }
+              if ($env:QUIET) { $memberLines | ForEach-Object { Write-Host $_ } }
+              [IO.File]::WriteAllLines((Join-Path $summaryDir "$member.txt"), [string[]]$memberLines)
+              if ($env:QUIET -eq '1') {
+                $stage = Join-Path $env:RUNNER_TEMP "stage-$member"
+                if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+                New-Item -ItemType Directory -Force -Path $stage | Out-Null
+                if (Test-Path $memberLog) { Copy-Item $memberLog (Join-Path $stage 'test.log') -Force }
+                $tcLog = Join-Path $env:RUNNER_TEMP 'toolchain.log'
+                if ($member.StartsWith('rust') -and (Test-Path $tcLog)) { Copy-Item $tcLog $stage -Force }
+                $testRunsDir = Join-Path 'report' 'test-runs'
+                if (Test-Path $testRunsDir) { Copy-Item $testRunsDir (Join-Path $stage 'test-runs') -Recurse -Force }
+                $zip = Join-Path $env:RUNNER_TEMP "report-$member.zip"
+                if (Test-Path $zip) { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
+                Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+                Protect-TestFile -InFile $zip -OutFile (Join-Path $sealedDir "$member.sealed") -PublicKeyXml $env:LOG_PUBLIC_KEY
+                Remove-Item -LiteralPath $zip, $stage -Recurse -Force -ErrorAction SilentlyContinue
+              } elseif (Test-Path $memberLog) {
+                Copy-Item $memberLog (Join-Path $plainDir "test-$member.log") -Force
+              }
+            }
+            if (Test-Path (Join-Path $env:RUNNER_TEMP 'rust-dependencies-built')) {
+              "all_crates=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            }
+            exit $overallCode
+          }
           # Non-Rust suites were already selected by plan and skip Fetch main, so omit -Changed and -RustCrates.
           # Rust suites with precomputed -RustCrates also skip Fetch main and omit -Changed.
-          if (-not $env:SUITE.StartsWith('rust')) {
-            $filteredArgs = @()
-            for ($i = 0; $i -lt $extraArgs.Count; $i++) {
-              if ($extraArgs[$i] -ieq '-Changed') { continue }
-              if ($extraArgs[$i] -ieq '-RustCrates') { $i++; continue }
-              $filteredArgs += $extraArgs[$i]
-            }
-            $extraArgs = $filteredArgs
-          } elseif ($extraArgs -contains '-RustCrates') {
-            $extraArgs = @($extraArgs | Where-Object { $_ -ine '-Changed' })
-          }
+          $extraArgs = @(Get-MemberExtraArgs -MemberSuite $env:SUITE -BaseArgs $extraArgs)
           $log = Join-Path $env:RUNNER_TEMP 'test.log'
           if ($isUnix) {
             $testArgs = @('-NoProfile', '-File', 'tools/test.ps1', '-Local') + $extraArgs + @('-Only', $env:SUITE)
@@ -712,10 +860,8 @@ jobs:
           }
           # This suite's lines (ocr has two) without the run total; the report job joins them.
           $lines = @()
-          if (Test-Path $log) { $lines = @(Get-Content $log | Where-Object { $_ -match '^\s+\S+\s+(PASS|FAIL)\b' -and $_ -notmatch '^\s+total\s' }) }
+          if (Test-Path $log) { $lines = @(Get-Content $log | Where-Object { $_ -match '^\s+\S+\s+(PASS|FAIL|nothing to test)\b' -and $_ -notmatch '^\s+total\s' }) }
           if ($env:QUIET) { $lines | ForEach-Object { Write-Host $_ } }
-          $summaryDir = Join-Path $env:RUNNER_TEMP 'summary'
-          New-Item -ItemType Directory -Force -Path $summaryDir | Out-Null
           [IO.File]::WriteAllLines((Join-Path $summaryDir "$env:SUITE.txt"), [string[]]$lines)
           # test.ps1 leaves this file once every third-party crate is built.
           if (Test-Path (Join-Path $env:RUNNER_TEMP 'rust-dependencies-built')) {
@@ -734,7 +880,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Seal the test reports
-        if: always() && env.QUIET == '1'
+        if: always() && env.QUIET == '1' && !startsWith(matrix.suite, 'pack-')
         env:
           LOG_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
           SUITE: ${{ matrix.suite }}
@@ -776,8 +922,199 @@ jobs:
             report/test-runs/*.md
             report/test-runs/junit/
             ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/packed-logs/
           retention-days: 1
           if-no-files-found: ignore
+
+      - name: Build single-suite report
+        id: inline-report
+        if: >-
+          !cancelled() &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '[]' &&
+          !contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites, ',')
+        env:
+          SUITE: ${{ matrix.suite }}
+          PACK_JSON: ${{ inputs.pack }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          JOB_ARGS: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args }}
+        run: |
+          $combined = Join-Path $env:RUNNER_TEMP 'combined-report'
+          New-Item -ItemType Directory -Force -Path $combined | Out-Null
+          $memberSuites = @($env:SUITE)
+          if ($env:PACK_JSON) {
+            try {
+              $packObj = $env:PACK_JSON | ConvertFrom-Json -ErrorAction Stop
+              $prop = $packObj.PSObject.Properties[$env:SUITE]
+              if ($prop -and $prop.Value -and $prop.Value.suites) {
+                $memberSuites = @($prop.Value.suites | ForEach-Object { [string]$_ } | Where-Object { $_ })
+              }
+            } catch { }
+          }
+          $lines = @()
+          $seconds = 0.0
+          foreach ($mSuite in $memberSuites) {
+            $sumFile = Join-Path $env:RUNNER_TEMP "summary/$mSuite.txt"
+            $got = @()
+            if (Test-Path $sumFile) { $got = @(Get-Content $sumFile | Where-Object { $_.Trim() }) }
+            if (-not $got.Count) { $got = @(('  {0,-11} FAIL {1,8}' -f $mSuite, 'no result')) }
+            foreach ($line in $got) {
+              $lines += $line
+              $m = [regex]::Match($line, '([\d,]+(?:\.\d+)?)s\s*$')
+              if ($m.Success) { $seconds += [double]($m.Groups[1].Value -replace ',', '') }
+            }
+          }
+          if ($lines.Count) { $lines += ('  {0,-11} {1,14}' -f 'total', ('{0:N1}s' -f $seconds)) }
+          [IO.File]::WriteAllLines((Join-Path $combined 'summary.txt'), [string[]]$lines)
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($env:QUIET -eq '1') {
+            $sealedDir = Join-Path $env:RUNNER_TEMP 'sealed'
+            if (Test-Path $sealedDir) { Copy-Item (Join-Path $sealedDir '*') $combined -Force }
+          } else {
+            $testLog = Join-Path $env:RUNNER_TEMP 'test.log'
+            if (Test-Path $testLog) { Copy-Item $testLog $combined -Force }
+            $packedLogs = Join-Path $env:RUNNER_TEMP 'packed-logs'
+            if (Test-Path $packedLogs) { Copy-Item (Join-Path $packedLogs '*') $combined -Force }
+            $mdFiles = @(Get-ChildItem -Path 'report/test-runs' -Filter '*.md' -File -ErrorAction SilentlyContinue)
+            if ($mdFiles.Count) {
+              $destRuns = Join-Path $combined 'report/test-runs'
+              New-Item -ItemType Directory -Force -Path $destRuns | Out-Null
+              foreach ($f in $mdFiles) { Copy-Item $f.FullName $destRuns -Force }
+            }
+            if (Test-Path 'report/test-runs/junit') {
+              $destRuns = Join-Path $combined 'report/test-runs'
+              New-Item -ItemType Directory -Force -Path $destRuns | Out-Null
+              Copy-Item 'report/test-runs/junit' (Join-Path $destRuns 'junit') -Recurse -Force
+            }
+          }
+          $failed = @($lines | Where-Object { $_ -match '\sFAIL\b' })
+          $nothingCount = @($lines | Where-Object { $_ -match '\snothing to test\b' }).Count
+          $passedCount = @($lines | Where-Object { $_ -match '\sPASS\b' }).Count
+          $explicitOnly = [bool]($env:JOB_ARGS -match '(?:^|\s)-Only(?:\s|$)')
+          $ok = ($env:TEST_OUTCOME -eq 'success') -and ($failed.Count -eq 0) -and -not ($nothingCount -gt 0 -and ($passedCount -eq 0 -or $explicitOnly))
+          "ok=$($ok.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Report single suite to the PR
+        id: inline-comment
+        if: >-
+          !cancelled() &&
+          (env.QUIET != '1' || steps.source.outcome == 'success') &&
+          (github.event_name == 'pull_request' || inputs.pr != '') &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '[]' &&
+          !contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites, ',')
+        env:
+          GH_TOKEN: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_TOKEN || github.token }}
+          REPO: ${{ vars.TEST_SOURCE_REPO != '' && secrets.SOURCE_REPO || github.repository }}
+          PR: ${{ inputs.pr || github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          OK: ${{ steps.inline-report.outputs.ok }}
+          TEST_RESULT: ${{ steps.test.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $sha = $env:PR_SHA
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $sha = ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH) | ConvertFrom-Json).inputs.ref
+            if ($env:QUIET -and $sha -cnotmatch '^[0-9a-f]{40}\z') {
+              throw 'Refused ref: runner mode requires a 40-character commit SHA'
+            }
+          }
+          $summaryPath = Join-Path $env:RUNNER_TEMP 'combined-report/summary.txt'
+          $lines = @()
+          if (Test-Path $summaryPath) { $lines = @(Get-Content $summaryPath | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+          $failed = @($lines | Where-Object { $_ -match '\sFAIL\b' } | ForEach-Object { ($_ -split '\s+')[0] })
+          $nothing = @($lines | Where-Object { $_ -match '\snothing to test\b' } | ForEach-Object { ($_ -split '\s+')[0] })
+          $passed = @($lines | Where-Object { $_ -match '\sPASS\b' })
+          if ($env:TEST_RESULT -eq 'cancelled') {
+            $head = 'orch-tests: cancelled before every suite finished'
+            $lines = @($lines | ForEach-Object { $_ -replace '\bFAIL(\s+no result)$', 'CANCELLED$1' })
+          } elseif ($failed.Count -eq 0 -and $nothing.Count -gt 0 -and $passed.Count -eq 0) {
+            $head = 'orch-tests: nothing to test (no tests ran)'
+          } elseif ($env:OK -ne 'true' -and $failed.Count -eq 0 -and $nothing.Count -gt 0) {
+            $head = 'orch-tests: fail nothing to test in requested suites: ' + ($nothing -join ', ')
+          } elseif ($env:OK -eq 'true' -and [int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
+            $head = 'orch-tests: FLAKY (passed on retry, check the first attempt)'
+          } elseif ($env:OK -eq 'true') {
+            $head = 'orch-tests: pass ' + (($lines | Where-Object { $_ -match '^total' }) -join ' ')
+            if ($nothing.Count -gt 0) { $head += " (nothing to test: $($nothing -join ', '))" }
+          } else {
+            $why = if ($failed.Count) { 'failed suites: ' + ($failed -join ', ') } else { 'the run did not finish, see the log' }
+            $head = "orch-tests: fail $why"
+          }
+          $body = (@($head, '', "Tested: $sha", '', '```') + $lines + @('```', '', "Log: $env:RUN_URL")) -join "`n"
+          $file = "$env:RUNNER_TEMP/comment.md"
+          [IO.File]::WriteAllText($file, $body, (New-Object Text.UTF8Encoding $false))
+          $existingId = ''
+          if ([int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
+            $logMarker = "Log: $env:RUN_URL"
+            try {
+              $global:LASTEXITCODE = 0
+              # Discard stderr and never include stdout in warnings: gh --paginate streams earlier
+              # pages as they arrive, so a later-page failure would leak private PR comments.
+              $rawPages = @(& gh api --paginate --slurp "repos/$env:REPO/issues/$env:PR/comments" 2>$null)
+              if ($LASTEXITCODE -ne 0) {
+                throw "gh api exited $LASTEXITCODE"
+              }
+              try {
+                $parsedPages = (($rawPages -join "`n") | ConvertFrom-Json)
+              } catch {
+                throw 'invalid JSON response'
+              }
+              foreach ($page in @($parsedPages)) {
+                if ($null -eq $page) { continue }
+                foreach ($c in @($page)) {
+                  if ($null -eq $c -or -not $c.id -or -not $c.body) { continue }
+                  $bodyLines = @(([string]$c.body) -split '\r?\n' | ForEach-Object { $_.Trim() })
+                  if ($bodyLines.Count -gt 0 -and $bodyLines[0] -match '^orch-tests:' -and ($bodyLines -ccontains $logMarker)) {
+                    $existingId = [string]$c.id
+                  }
+                }
+              }
+            } catch {
+              Write-Warning "Could not look up prior PR comment for this run ($($_.Exception.Message)); posting a new comment."
+            }
+          }
+          if ($existingId) {
+            $global:LASTEXITCODE = 0
+            $null = & gh api -X PATCH "repos/$env:REPO/issues/comments/$existingId" -F "body=@$file" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Could not update prior PR comment $existingId (gh api exited $LASTEXITCODE); posting a new comment."
+              $existingId = ''
+            }
+          }
+          if (-not $existingId) {
+            gh pr comment $env:PR --repo $env:REPO --body-file $file
+          }
+
+      - name: Keep the single-suite test report
+        id: inline-upload
+        if: >-
+          !cancelled() &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '[]' &&
+          !contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites, ',')
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-${{ github.run_id }}
+          overwrite: ${{ github.run_attempt != '1' }}
+          path: ${{ runner.temp }}/combined-report/
+          retention-days: 14
+          if-no-files-found: ignore
+          compression-level: ${{ vars.TEST_SOURCE_REPO != '' && '0' || '6' }}
+
+      - name: Finish single-suite report
+        id: inline-finish
+        if: >-
+          !cancelled() &&
+          steps.inline-report.outcome == 'success' &&
+          steps.inline-upload.outcome == 'success' &&
+          (env.QUIET != '1' || steps.source.outcome == 'success') &&
+          (steps.inline-comment.outcome == 'success' || steps.inline-comment.outcome == 'skipped') &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) != '[]' &&
+          !contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites, ',')
+        run: |
+          'done=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Keep only third-party crates for the Rust cache
         id: rust-trim
@@ -820,7 +1157,7 @@ jobs:
           key: ${{ steps.lint-base-cache.outputs.cache-primary-key }}
 
       - name: Prune superseded Rust base caches
-        if: always() && inputs.pr == '' && (steps.rust-base-save.outcome == 'success' || steps.lint-base-save.outcome == 'success')
+        if: always() && inputs.pr == '' && !endsWith(inputs.run_key, '-keep') && (steps.rust-base-save.outcome == 'success' || steps.lint-base-save.outcome == 'success')
         env:
           GH_TOKEN: ${{ github.token }}
           PREFIX: rust-base-v1-${{ runner.os }}-
@@ -857,7 +1194,7 @@ jobs:
           key: ${{ steps.lint-cache.outputs.cache-primary-key }}
 
       - name: Prune superseded Rust deps caches
-        if: always() && inputs.pr == '' && steps.rust-trim.outputs.save == 'true'
+        if: always() && inputs.pr == '' && !endsWith(inputs.run_key, '-keep') && steps.rust-trim.outputs.save == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           FAMILY: ${{ steps.rust-key.outputs.family }}
@@ -899,7 +1236,18 @@ jobs:
 
   report:
     needs: [plan, test]
-    if: always() && needs.plan.result != 'skipped'
+    # Not always(): GitHub keeps such a job through a cancel, so a replaced run waited hours for a
+    # runner just to report nothing, and its replacement could not start until it had.
+    # Single-job runs report inline inside the test job and skip this job unless the test job ended
+    # before completing inline reporting (e.g. crash or runner timeout).
+    if: >-
+      !cancelled() &&
+      (needs.plan.result == 'failure' ||
+       ((needs.plan.result != 'skipped' || (github.event_name == 'workflow_dispatch' && inputs.suites != '')) &&
+        (((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) == '' ||
+         ((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites) == '[]' ||
+         contains((github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites, ',') ||
+         needs.test.outputs.inline_reported != 'true')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -947,12 +1295,28 @@ jobs:
       - name: Join the suite lines
         id: summary
         env:
-          SUITES: ${{ needs.plan.outputs.suites }}
-          PLAN: ${{ needs.plan.result }}
+          SUITES: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.suites || needs.plan.outputs.suites }}
+          PACK_JSON: ${{ inputs.pack }}
+          PLAN: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && 'success' || needs.plan.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          JOB_ARGS: ${{ (github.event_name == 'workflow_dispatch' && inputs.suites != '') && inputs.test_args || needs.plan.outputs.args }}
         run: |
           $suites = @()
           if ($env:SUITES) { $suites = @($env:SUITES | ConvertFrom-Json) }
+          $packObj = $null
+          if ($env:PACK_JSON) {
+            try { $packObj = $env:PACK_JSON | ConvertFrom-Json -ErrorAction Stop } catch { $packObj = $null }
+          }
+          $expandedSuites = @()
+          foreach ($suite in $suites) {
+            $prop = if ($packObj) { $packObj.PSObject.Properties[$suite] } else { $null }
+            if ($prop -and $prop.Value -and $prop.Value.suites) {
+              $expandedSuites += @($prop.Value.suites | ForEach-Object { [string]$_ } | Where-Object { $_ })
+            } else {
+              $expandedSuites += $suite
+            }
+          }
+          $suites = @($expandedSuites)
           $lines = @()
           $seconds = 0.0
           foreach ($suite in $suites) {
@@ -973,8 +1337,11 @@ jobs:
           [IO.File]::WriteAllLines("$PWD/report/summary.txt", [string[]]$lines)
           $lines | ForEach-Object { Write-Host $_ }
           $failed = @($lines | Where-Object { $_ -match '\sFAIL\b' })
+          $nothingCount = @($lines | Where-Object { $_ -match '\snothing to test\b' }).Count
+          $passedCount = @($lines | Where-Object { $_ -match '\sPASS\b' }).Count
+          $explicitOnly = [bool]($env:JOB_ARGS -match '(?:^|\s)-Only(?:\s|$)')
           $testOk = ($env:TEST_RESULT -eq 'success') -or ($env:TEST_RESULT -eq 'skipped' -and $suites.Count -eq 0)
-          $ok = ($env:PLAN -eq 'success') -and $testOk -and ($failed.Count -eq 0)
+          $ok = ($env:PLAN -eq 'success') -and $testOk -and ($failed.Count -eq 0) -and -not ($nothingCount -gt 0 -and ($passedCount -eq 0 -or $explicitOnly))
           "ok=$($ok.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       # A run a newer push cancelled says nothing: its "no result" lines are not a failure.
@@ -1000,15 +1367,22 @@ jobs:
           $lines = @()
           if (Test-Path report/summary.txt) { $lines = @(Get-Content report/summary.txt | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
           $failed = @($lines | Where-Object { $_ -match '\sFAIL\b' } | ForEach-Object { ($_ -split '\s+')[0] })
+          $nothing = @($lines | Where-Object { $_ -match '\snothing to test\b' } | ForEach-Object { ($_ -split '\s+')[0] })
+          $passed = @($lines | Where-Object { $_ -match '\sPASS\b' })
           if ($env:TEST_RESULT -eq 'cancelled') {
             # A newer push or a person stopped the suites. cancelled() can still be false here.
             $head = 'orch-tests: cancelled before every suite finished'
             $lines = @($lines | ForEach-Object { $_ -replace '\bFAIL(\s+no result)$', 'CANCELLED$1' })
+          } elseif ($failed.Count -eq 0 -and $nothing.Count -gt 0 -and $passed.Count -eq 0) {
+            $head = 'orch-tests: nothing to test (no tests ran)'
+          } elseif ($env:OK -ne 'true' -and $failed.Count -eq 0 -and $nothing.Count -gt 0) {
+            $head = 'orch-tests: fail nothing to test in requested suites: ' + ($nothing -join ', ')
           } elseif ($env:OK -eq 'true' -and [int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
             # Test names stay in the sealed logs. The checking PC identifies the recovered jobs.
             $head = 'orch-tests: FLAKY (passed on retry, check the first attempt)'
           } elseif ($env:OK -eq 'true') {
             $head = 'orch-tests: pass ' + (($lines | Where-Object { $_ -match '^total' }) -join ' ')
+            if ($nothing.Count -gt 0) { $head += " (nothing to test: $($nothing -join ', '))" }
           } else {
             $why = if ($failed.Count) { 'failed suites: ' + ($failed -join ', ') } else { 'the run did not finish, see the log' }
             $head = "orch-tests: fail $why"

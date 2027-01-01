@@ -104,7 +104,7 @@ jobs:
             rust-deps-v2-${{ runner.os }}-${{ steps.rust-key.outputs.week }}-
             rust-deps-v2-${{ runner.os }}-
 
-      # The crates, the profile and the linker are the rust suite's, so its cache fits. That profile
+      # The Rust suite shares its profile and linker with this engine build. The profile
       # optimizes what reads text and compares pictures.
       - name: Build
         run: |
@@ -115,7 +115,8 @@ jobs:
           if ($code -eq 0) {
             $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = 'rust-lld.exe'
             Set-Location native
-            & cargo build --locked --workspace --exclude window --bin AutomatoesEngine *>> $log
+            # The shipped sidecar has the same binary name and refuses Dev Editor scans.
+            & cargo build --locked -p engine --bin AutomatoesEngine *>> $log
             $code = $LASTEXITCODE
           }
           Write-Host "build exit $code (output sealed)"
@@ -149,7 +150,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $logs = "$env:RUNNER_TEMP\logs"
           New-Item -ItemType Directory -Force -Path $logs, "$env:RUNNER_TEMP\sealed" | Out-Null
-          foreach ($log in @("$env:RUNNER_TEMP\build.log", "$env:RUNNER_TEMP\scan.log")) {
+          foreach ($log in @("$env:RUNNER_TEMP\build.log", "$env:RUNNER_TEMP\scan.log", "$env:RUNNER_TEMP\scan\data\logs\app.txt")) {
             if (Test-Path $log) { Copy-Item $log $logs }
           }
           . .\tools\scan_packs.ps1
